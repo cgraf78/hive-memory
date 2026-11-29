@@ -658,13 +658,22 @@ if [[ "$host_prefix" == /data/data/com.termux/files/usr &&
         >"$termux_root/out" 2>"$termux_root/err" || rc=$?
       _assert_exit "installer: real x86_64 Termux rejects unpublished Android asset" \
         1 "$rc"
-      _assert_contains "installer: real Termux reports the unavailable platform" \
-        'no published release for android-x86_64' \
-        "$(cat "$termux_root/err")"
-      if [[ ! -s "$termux_curl_log" ]]; then
-        _pass "installer: real Termux rejects unavailable platform before curl"
+      # This project publishes no android-x86_64 build. Older shared
+      # installers refuse that platform before any download; newer ones ask
+      # the release for it and name it when it is missing. Either is correct,
+      # as long as no other platform's asset is ever requested.
+      termux_err=$(cat "$termux_root/err")
+      if [[ "$termux_err" == *'no published release for android-x86_64'* ||
+        "$termux_err" == *'may not publish android-x86_64'* ]]; then
+        _pass "installer: real Termux reports the unavailable platform"
       else
-        _fail "installer: real Termux rejects unavailable platform before curl"
+        _fail "installer: real Termux reports the unavailable platform: $termux_err"
+      fi
+      if ! grep -qE -- '-(android-aarch64|linux-[a-z0-9_]+-musl)\.tar\.gz' \
+        "$termux_curl_log" 2>/dev/null; then
+        _pass "installer: real Termux requests no other platform's asset"
+      else
+        _fail "installer: real Termux requests no other platform's asset"
       fi
       ;;
     *)
