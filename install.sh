@@ -250,10 +250,13 @@ case "$uname_s" in
     release_platform=macos-$release_arch
     ;;
   Linux)
+    # Android is detected first so an Android host never takes a Linux
+    # archive, which links against glibc/musl rather than Bionic. Releases
+    # always publish android-aarch64 (phones); android-x86_64 (emulators) is
+    # optional per project, so a release without it fails at the checksum
+    # download below with that platform named.
     if [[ "$uname_o" == Android || -n ${ANDROID_ROOT:-} ]]; then
-      [[ "$release_arch" == aarch64 ]] ||
-        die "no published release for android-$release_arch"
-      release_platform=android-aarch64
+      release_platform=android-$release_arch
     else
       release_platform=linux-$release_arch-musl
     fi
@@ -434,8 +437,13 @@ if [[ -z "$archive" ]]; then
   archive_is_private=1
   checksum=$archive.sha256
   download_base=https://github.com/$release_repo/releases/download/$requested_version
-  fetch_release -o "$checksum" "$download_base/$archive_name.sha256" >/dev/null ||
+  if ! fetch_release -o "$checksum" "$download_base/$archive_name.sha256" >/dev/null; then
+    # Only android-aarch64 is guaranteed among the Android builds, so name the
+    # likely cause instead of leaving a bare download failure.
+    [[ "$release_platform" != android-x86_64 ]] ||
+      die "cannot download checksum for $archive_name; release $requested_version may not publish android-x86_64"
     die "cannot download checksum for $archive_name"
+  fi
   fetch_release -o "$archive" "$download_base/$archive_name" >/dev/null ||
     die "cannot download $archive_name"
 fi
