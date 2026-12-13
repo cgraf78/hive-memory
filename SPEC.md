@@ -1500,19 +1500,23 @@ Behavior:
 - requires or infers `HIVE_MEMORY_AGENT_ID` and `HIVE_MEMORY_SESSION_ID` for
   session-scoped behavior. Missing session ID downgrades to stateless behavior
   with a warning rather than making hooks reimplement fallback logic.
+
 - accepts the same project path hint model as `hm context` through
   `--project PATH` or `HIVE_MEMORY_PROJECT`; hooks may pass a file, buffer,
   tool working directory, or launch path.
+
 - internally sets hook-mode semantics for the event. Hook scripts do not need to
   export `HIVE_MEMORY_HOOK_ACTIVE=1` when they call `hm hook`; the command
   applies the same recursion guards, cache fallback, and coalescing behavior
   itself. `HIVE_MEMORY_HOOK_ACTIVE=1` remains supported for hook scripts that
   call lower-level primitives directly.
+
 - `session-start`: resolves agent/project/store policy and emits/records initial
   context when a local rendered snapshot or projection is available. A cold
   local miss returns `context_emitted=false` immediately, schedules detached
   hydration, and leaves the selection unrecorded so prompt-submit can inject the
   hydrated context once in the same session.
+
 - `prompt-submit`: resolves the current project/store selection, emits context
   when the selection changed, otherwise runs bounded prompt-specific
   recall against `[defaults].search_sources`. Prompt recall keeps raw inbox
@@ -1573,6 +1577,7 @@ Behavior:
   (Unreadable hook state still fails prompt-submit earlier, as before.) A
   `context-reset` re-arms the follow-up because the host lost the earlier
   reminder. It returns `inject_context` and/or `remind` actions as needed.
+
 - `tool-complete`: after a successful tool event, reads session write receipts,
   clears `memory-pending` when a receipt past its base proves a memory write
   occurred, returns without waiting for canonical storage, and schedules detached index
@@ -1580,6 +1585,7 @@ Behavior:
   refreshes all configured stores and advances the receipt cursor only after
   every represented store was refreshed. Tool completion does not emit context
   or change the session's project selection.
+
 - `stop`: if `memory-pending` remains and no receipt appended after the
   intent shows the write happened, returns a reminder action. Several hosts
   never show stop-hook output to the model, so this reminder is best effort and
@@ -1591,8 +1597,10 @@ Behavior:
   refreshed for an hour, or dated more than an hour ahead, is stale: the worker
   it starts reclaims it, so a worker killed mid-run cannot disable
   classification.
+
 - `context-reset`: records that the host lost earlier context (see Delivery
   Tracking). It emits no actions.
+
 - privacy refusals, manifest identity conflicts, generated-file drift, and
   secret write refusals are surfaced as warnings/actions for hook adapters to
   show to the user; they are not silently downgraded to another store.

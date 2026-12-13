@@ -110,10 +110,7 @@ current = "GitHub Actions"
 stale = "Jenkins"
 
 [[stream]]
-facts = [
-  "The user lives in Portland.",
-  "The user has moved and now lives in Austin.",
-]
+facts = ["The user lives in Portland.", "The user has moved and now lives in Austin."]
 [[stream.query]]
 ask = "where the user lives"
 current = "Austin"
