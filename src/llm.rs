@@ -55,11 +55,6 @@ const ADAPTERS: &[Adapter] = &[
         argv: &["claude", "-p", "--tools", "", "--strict-mcp-config"],
         model_flag: Some("--model"),
     },
-    Adapter {
-        label: "gemini",
-        argv: &["gemini"],
-        model_flag: Some("--model"),
-    },
 ];
 
 struct Adapter {
@@ -677,7 +672,7 @@ mod tests {
     /// backend means updating both this test's documented list and ADAPTERS.
     #[test]
     fn adapters_match_documented_backends() {
-        const DOCUMENTED_CLI: &[&str] = &["claude", "codex", "gemini"];
+        const DOCUMENTED_CLI: &[&str] = &["claude", "codex"];
         let labels: Vec<&str> = ADAPTERS.iter().map(|a| a.label).collect();
         for expected in DOCUMENTED_CLI {
             assert!(

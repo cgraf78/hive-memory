@@ -27,7 +27,7 @@
 //!   cargo test --locked --test autocapture_eval -- --ignored --nocapture
 //! ```
 //!
-//! Caveat for nested-CLI backends (`claude -p`, `codex`, `gemini`): these are
+//! Caveat for nested-CLI backends (`claude -p`, `codex`): these are
 //! full agents, not clean completion endpoints. If they run under the operator's
 //! own config they load that config's hooks/memory and editorialize instead of
 //! returning the requested JSON, so extraction yields zero facts. Point them at

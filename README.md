@@ -30,7 +30,7 @@ back up and sync.
 
 - **One memory across sessions and agents.** Write a fact once with `hm
   remember`; recall it from any future session, with `claude`, `codex`,
-  `gemini`, `grok`, `muse`, or your own tooling.
+  `grok`, `muse`, or your own tooling.
 - **Cross-machine by file-sync.** A store is a directory with a stable UUID
   identity. Sync it however you already sync files; identity survives moves and
   renames.
@@ -146,8 +146,7 @@ ask the agent to remember something, connect your agent's lifecycle hooks to
 hooks](#inject-relevant-project-context-at-prompt-time-via-hooks)). `hm hook`
 returns a host-neutral action, so each host needs a small adapter.
 [AgentGuard](https://github.com/cgraf78/agentguard) can wire `hm` into Claude
-Code, Codex, Gemini CLI, Grok, Muse, and OpenCode; see its README for
-requirements.
+Code, Codex, Grok, Muse, and OpenCode; see its README for requirements.
 
 ---
 
@@ -280,8 +279,8 @@ update: wrote <new-id> in store personal
 Reconciliation picks **add**, **update**, **delete**, or **noop**. Update and
 delete don't erase anything — they write a new record that supersedes the old
 one, which is retained for audit. Capture and reconcile both require a model
-backend (configured `[classifier]`, or an installed `codex` / `claude` /
-`gemini`), and both refuse to write secret-looking content.
+backend (configured `[classifier]`, or an installed `codex` / `claude`), and
+both refuse to write secret-looking content.
 
 ### Keep memory current without deleting history (supersession)
 
@@ -379,14 +378,16 @@ apply_confidence = "high"
 ```
 
 In `mode = "auto"`, Hive Memory only auto-detects built-in classifier backends
-(`codex`, then `claude`, then `gemini`) whose labels also appear as `[agents]`
+(`codex`, then `claude`) whose labels also appear as `[agents]`
 keys — those CLIs already read memory through context, so classification adds
 no new implicit reader. `[agents.grok]` is store affinity for Grok as a memory
 agent; it does not make `grok` a classifier backend. `grok -p` has full tool
 access, so use `backend = "command"` / `mode = "on"` with a stdin-only wrapper
 if you want Grok to classify. Set `mode = "on"` with an explicit `backend` (or
 a `command` that reads a prompt on stdin and prints a JSON verdict) to use any
-other CLI. Inspect or test without writing via `hm classify --pending` and
+other CLI or API. The Gemini CLI is no longer a built-in backend, and
+`backend = "gemini"` is a config error; reach a Gemini model through
+`backend = "command"`. Inspect or test without writing via `hm classify --pending` and
 `hm classify --dry-run`.
 
 `hm retag <id> --kind <kind>` corrects a record's kind by hand. It can also
