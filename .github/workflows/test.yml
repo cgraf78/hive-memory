@@ -19,8 +19,10 @@ env:
 
 jobs:
   rust:
-    uses: cgraf78/actions/.github/workflows/rust-ci.yml@e470913149f423b4a0211fac3e5cd2b1331d9b5f
+    uses: cgraf78/actions/.github/workflows/rust-ci.yml@c311a7d2c282c84726771e77258807dbe3cd6390
     with:
+      # The pull request already ran macOS on the files that a merge pushes.
+      macos-on-main: when-changed
       # Cargo's minimum is a source-install contract; keep it exercised in the
       # shared quality gate alongside the default stable toolchain.
       msrv-toolchain: "1.89"
@@ -61,8 +63,10 @@ jobs:
           .termux-ci/hm
 
   shell:
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@e470913149f423b4a0211fac3e5cd2b1331d9b5f
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@c311a7d2c282c84726771e77258807dbe3cd6390
     with:
+      # The pull request already ran macOS on the files that a merge pushes.
+      macos-on-main: when-changed
       matrix-set: full
       profiles: base
       shellcheck-inventory-path: .github/shellcheck-files.txt
@@ -94,7 +98,7 @@ jobs:
       # files, so `.github/cgraf78-actions.lock` cannot be interpolated. This
       # gate verifies every unavoidable action literal and all vendored release
       # scripts still match that single reviewed dependency decision.
-      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@e470913149f423b4a0211fac3e5cd2b1331d9b5f
+      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@c311a7d2c282c84726771e77258807dbe3cd6390
 
   source-install:
     name: Locked source install
@@ -111,7 +115,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: cgraf78/actions/.github/actions/rust-toolchain@e470913149f423b4a0211fac3e5cd2b1331d9b5f
+        uses: cgraf78/actions/.github/actions/rust-toolchain@c311a7d2c282c84726771e77258807dbe3cd6390
 
       - name: Install from the locked checkout
         run: cargo install --path . --locked --root "$RUNNER_TEMP/hive-memory-install"
@@ -135,7 +139,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: cgraf78/actions/.github/actions/rust-toolchain@e470913149f423b4a0211fac3e5cd2b1331d9b5f
+        uses: cgraf78/actions/.github/actions/rust-toolchain@c311a7d2c282c84726771e77258807dbe3cd6390
 
       # These tests are intentionally separate from the default suite because
       # they create large synthetic stores/outboxes and measure real CLI
@@ -166,7 +170,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: cgraf78/actions/.github/actions/rust-toolchain@e470913149f423b4a0211fac3e5cd2b1331d9b5f
+        uses: cgraf78/actions/.github/actions/rust-toolchain@c311a7d2c282c84726771e77258807dbe3cd6390
 
       # Simulate the file-level behaviors cloud drives tend to produce around
       # agent writes: independent files merging, conflict copies, and renames.
