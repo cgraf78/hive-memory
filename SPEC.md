@@ -33,7 +33,7 @@ conflict, prefer this file for v1 behavior and update both documents deliberatel
 | import claude-memory | deferred | useful migration, not core write path |
 | compact proposals | deferred | proposal-only after core commands work |
 | cross-host curated writes | deferred | v1 curation is single-user per store |
-| OpenClaw / Gemini hooks | deferred | after Claude/Codex stabilize |
+| OpenClaw hooks | deferred | after Claude/Codex stabilize |
 | at-rest encryption | deferred | v1 documents the threat model honestly |
 | release artifacts/shdeps | required for v1 release | not required for first code milestone |
 
@@ -185,7 +185,7 @@ Validation rules:
 - In `mode = "auto"`, backend auto-detection only considers known backend labels
   that also exist under `[agents]`; `mode = "on"` or explicit `backend = ...`
   opts into the selected adapter. When multiple allowed backends are installed,
-  auto-detection prefers `codex`, then `claude`, then `gemini`. The backend
+  auto-detection prefers `codex`, then `claude`. The backend
   needs only model output, so built-in adapters restrict tools where the CLI
   allows it: `codex` runs with a read-only sandbox, and `claude` runs with no
   built-in tools and no MCP servers (`--tools "" --strict-mcp-config`). `grok` is a

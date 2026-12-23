@@ -238,7 +238,7 @@ pub struct DefaultsConfig {
 pub struct ClassifierConfig {
     /// `auto` | `on` | `off`.
     pub mode: String,
-    /// Optional explicit backend: `claude` | `codex` | `gemini` | `command`.
+    /// Optional explicit backend: `claude` | `codex` | `command`.
     pub backend: Option<String>,
     /// Custom argv when `backend = "command"`; prompt is written to stdin.
     pub command: Vec<String>,
@@ -1018,7 +1018,7 @@ impl PerformanceConfig {
 impl ClassifierConfig {
     fn from_raw(raw: RawClassifierConfig) -> Result<Self, ConfigError> {
         const MODES: &[&str] = &["auto", "on", "off"];
-        const BACKENDS: &[&str] = &["claude", "codex", "gemini", "command"];
+        const BACKENDS: &[&str] = &["claude", "codex", "command"];
         const CONFIDENCE: &[&str] = &["high", "medium"];
 
         let mode = raw.mode.unwrap_or_else(|| "off".to_owned());
@@ -2209,6 +2209,31 @@ mod tests {
             err,
             ConfigError::InvalidValue { key, value, .. }
                 if key == "classifier.mode" && value == "sometimes"
+        ));
+    }
+
+    /// A config that still names the retired Gemini CLI must say so at load time
+    /// instead of silently classifying with another backend.
+    #[test]
+    fn classifier_retired_gemini_backend_errors() {
+        let err = LoadedConfig::from_str_with_env(
+            r#"
+            default_store = "personal"
+
+            [stores.personal]
+            root = "/tmp/personal"
+
+            [classifier]
+            backend = "gemini"
+            "#,
+            env,
+        )
+        .expect_err("config fails");
+
+        assert!(matches!(
+            err,
+            ConfigError::InvalidValue { key, value, .. }
+                if key == "classifier.backend" && value == "gemini"
         ));
     }
 

@@ -1471,9 +1471,7 @@ fn run_capture(args: CaptureArgs, context: CliContext) -> Result<()> {
         None,
     )
     .ok_or_else(|| {
-        anyhow::anyhow!(
-            "no usable model backend; configure [classifier] or install codex/claude/gemini"
-        )
+        anyhow::anyhow!("no usable model backend; configure [classifier] or install codex/claude")
     })?;
 
     let conversation = match &args.text {
@@ -1804,9 +1802,7 @@ fn run_reconcile(args: ReconcileArgs, context: CliContext) -> Result<()> {
         None,
     )
     .ok_or_else(|| {
-        anyhow::anyhow!(
-            "no usable model backend; configure [classifier] or install codex/claude/gemini"
-        )
+        anyhow::anyhow!("no usable model backend; configure [classifier] or install codex/claude")
     })?;
 
     let candidate = match args.text {
