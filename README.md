@@ -30,7 +30,7 @@ back up and sync.
 
 - **One memory across sessions and agents.** Write a fact once with `hm
   remember`; recall it from any future session, with `claude`, `codex`,
-  `grok`, `muse`, or your own tooling.
+  `grok`, `muse`, `pi`, or your own tooling.
 - **Cross-machine by file-sync.** A store is a directory with a stable UUID
   identity. Sync it however you already sync files; identity survives moves and
   renames.
@@ -146,7 +146,7 @@ ask the agent to remember something, connect your agent's lifecycle hooks to
 hooks](#inject-relevant-project-context-at-prompt-time-via-hooks)). `hm hook`
 returns a host-neutral action, so each host needs a small adapter.
 [AgentGuard](https://github.com/cgraf78/agentguard) can wire `hm` into Claude
-Code, Codex, Grok, Muse, and OpenCode; see its README for requirements.
+Code, Codex, Grok, Muse, OpenCode, and Pi; see its README for requirements.
 
 ---
 
