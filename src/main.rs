@@ -2022,72 +2022,6 @@ fn context_session_id() -> Option<String> {
         .filter(|value| !value.trim().is_empty())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{normalize_supersedes, validate_validity_window};
-    use crate::cli::context::{ContextKeyPolicy, context_selection_key};
-
-    #[test]
-    fn context_key_tracks_inbox_and_search_only_policy() {
-        let stores = ["personal".to_owned()];
-        let scopes = ["global".to_owned()];
-        let sources = ["remembered".to_owned()];
-        let strict = context_selection_key(
-            "codex",
-            &stores,
-            Some("project-a"),
-            Some("/repo"),
-            &scopes,
-            &sources,
-            ContextKeyPolicy {
-                include_inbox: false,
-                include_search_only: false,
-                strategy: "relevance",
-            },
-        );
-        let inbox = context_selection_key(
-            "codex",
-            &stores,
-            Some("project-a"),
-            Some("/repo"),
-            &scopes,
-            &sources,
-            ContextKeyPolicy {
-                include_inbox: true,
-                include_search_only: true,
-                strategy: "relevance",
-            },
-        );
-
-        assert_ne!(strict, inbox);
-        assert!(strict.contains("include_inbox=false"));
-        assert!(inbox.contains("include_search_only=true"));
-    }
-
-    #[test]
-    fn validity_window_rejects_inverted_range() {
-        let err =
-            validate_validity_window(Some("2030-01-01T00:00:00Z"), Some("2020-01-01T00:00:00Z"))
-                .expect_err("inverted window rejected");
-
-        assert!(err.to_string().contains("--valid-from must be earlier"));
-    }
-
-    #[test]
-    fn supersedes_ids_are_trimmed_deduplicated_and_non_empty() {
-        assert_eq!(
-            normalize_supersedes(vec![
-                " old-id ".to_owned(),
-                "old-id".to_owned(),
-                "new-id".to_owned(),
-            ])
-            .expect("supersedes"),
-            vec!["old-id".to_owned(), "new-id".to_owned()]
-        );
-        assert!(normalize_supersedes(vec![" ".to_owned()]).is_err());
-    }
-}
-
 fn hook_options(config: &Config) -> write::AtomicWriteOptions {
     write::AtomicWriteOptions {
         fsync: config.storage.fsync.into(),
@@ -2481,4 +2415,70 @@ fn now_rfc3339() -> String {
     OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .expect("RFC3339 formatting is infallible for UTC timestamps")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize_supersedes, validate_validity_window};
+    use crate::cli::context::{ContextKeyPolicy, context_selection_key};
+
+    #[test]
+    fn context_key_tracks_inbox_and_search_only_policy() {
+        let stores = ["personal".to_owned()];
+        let scopes = ["global".to_owned()];
+        let sources = ["remembered".to_owned()];
+        let strict = context_selection_key(
+            "codex",
+            &stores,
+            Some("project-a"),
+            Some("/repo"),
+            &scopes,
+            &sources,
+            ContextKeyPolicy {
+                include_inbox: false,
+                include_search_only: false,
+                strategy: "relevance",
+            },
+        );
+        let inbox = context_selection_key(
+            "codex",
+            &stores,
+            Some("project-a"),
+            Some("/repo"),
+            &scopes,
+            &sources,
+            ContextKeyPolicy {
+                include_inbox: true,
+                include_search_only: true,
+                strategy: "relevance",
+            },
+        );
+
+        assert_ne!(strict, inbox);
+        assert!(strict.contains("include_inbox=false"));
+        assert!(inbox.contains("include_search_only=true"));
+    }
+
+    #[test]
+    fn validity_window_rejects_inverted_range() {
+        let err =
+            validate_validity_window(Some("2030-01-01T00:00:00Z"), Some("2020-01-01T00:00:00Z"))
+                .expect_err("inverted window rejected");
+
+        assert!(err.to_string().contains("--valid-from must be earlier"));
+    }
+
+    #[test]
+    fn supersedes_ids_are_trimmed_deduplicated_and_non_empty() {
+        assert_eq!(
+            normalize_supersedes(vec![
+                " old-id ".to_owned(),
+                "old-id".to_owned(),
+                "new-id".to_owned(),
+            ])
+            .expect("supersedes"),
+            vec!["old-id".to_owned(), "new-id".to_owned()]
+        );
+        assert!(normalize_supersedes(vec![" ".to_owned()]).is_err());
+    }
 }
