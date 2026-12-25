@@ -1988,3 +1988,37 @@ fn superseded_hits_do_not_crowd_out_live_recall() {
         );
     }
 }
+
+/// A memory above the configured context budget, not just above the host's
+/// limit, must neither hide the others nor go unmentioned.
+#[test]
+fn memory_above_the_context_budget_does_not_hide_the_rest() {
+    let fx = Fixture::new("delivery-above-budget");
+    fx.remember(&"padding ".repeat(2_200), None);
+    let curated = fx
+        .state
+        .with_file_name("personal/memories/global/handbook.md");
+    fs::create_dir_all(curated.parent().expect("parent")).expect("create curated folder");
+    fs::write(&curated, "Handbook. ".repeat(1_800)).expect("write curated file");
+    fx.refresh();
+
+    for (session, extra) in [
+        ("above-untracked", &[][..]),
+        (
+            "above-tracked",
+            &["--delivery", "persistent", "--max-context-bytes", "9000"],
+        ),
+    ] {
+        let start = fx.session_start(session, &fx.repo_a, extra);
+        let body = context_body(&start).unwrap_or_else(|| panic!("no context: {start}"));
+        assert!(
+            body.contains(GLOBAL_A) && body.contains(GLOBAL_B),
+            "{session}: {body}"
+        );
+        assert_eq!(
+            body.matches("omitted=\"too-large\"").count(),
+            2,
+            "{session}: {body}"
+        );
+    }
+}

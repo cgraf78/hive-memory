@@ -861,6 +861,7 @@ fn cached_decision_label(value: &str) -> &'static str {
         "audience" => "audience",
         "search-only" => "search-only",
         "budget" => "budget",
+        "too-large" => "too-large",
         _ => "unknown",
     }
 }

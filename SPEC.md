@@ -1252,7 +1252,10 @@ Behavior:
   from `hm remember`, and relevant search results. Raw notes only participate
   when `--include-inbox` is passed.
 - respects `--max-tokens` approximately; the v1 heuristic is `len(utf8_bytes) / 4`
-  for budget estimation. Default token-ish budget: 4000.
+  for budget estimation. Default token-ish budget: 4000. Memories are packed
+  first-fit-then-stop in rank order. A memory larger than the whole budget is
+  replaced by a pointer block (`omitted="too-large"`, three at most, before the
+  memories) that names `hm get`, and packing continues past it.
 - `--all-stores` is DEFERRED (not accepted in v1); once shipped it MUST be
   refused when config disables broad reads.
 - audience filter: when `--as-agent <id>` is set, agent-private notes whose
