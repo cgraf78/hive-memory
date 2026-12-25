@@ -182,6 +182,11 @@ Validation rules:
 - `[classifier]` defaults to `mode = "off"`. Invalid `mode`, `backend`,
   `apply_confidence`, non-positive limits/timeouts, invalid `min_interval`, or
   `backend = "command"` with an empty `command` are config errors.
+- `classifier.timeout_seconds` limits one backend run, its output included. When
+  the backend has ended but a process it left behind keeps stdout or stderr
+  open, `hm` waits until the limit. With stdout still open it then uses the
+  output only if it has a complete answer; otherwise the run counts as timed
+  out.
 - In `mode = "auto"`, backend auto-detection only considers known backend labels
   that also exist under `[agents]`; `mode = "on"` or explicit `backend = ...`
   opts into the selected adapter. When multiple allowed backends are installed,

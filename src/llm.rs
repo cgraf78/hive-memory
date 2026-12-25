@@ -7,10 +7,11 @@
 
 use crate::note;
 use serde::Deserialize;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::{Duration, Instant};
 
 /// Bump when the prompt or application policy changes enough to re-review
 /// previously LLM-classified records. Manual verdicts are exempt.
@@ -135,7 +136,8 @@ pub struct Verdict {
 /// Invocation failure.
 #[derive(Debug)]
 pub enum LlmError {
-    /// Backend exceeded the configured timeout and was killed.
+    /// No complete answer within the configured timeout. A backend that still
+    /// runs then is killed.
     Timeout,
     /// Backend failed to spawn, wait, or exited nonzero.
     Backend(String),
@@ -234,7 +236,8 @@ pub fn invoke_with_env(
     timeout: Duration,
     env: &[(&str, &str)],
 ) -> Result<Verdict, LlmError> {
-    let stdout = run_backend_raw(backend, prompt, timeout, env)?;
+    let is_answer = |stdout: &str| parse_verdict(stdout).is_some();
+    let stdout = run_backend_raw(backend, prompt, timeout, env, &is_answer)?;
     parse_verdict(&stdout).ok_or(LlmError::InvalidOutput)
 }
 
@@ -242,8 +245,24 @@ pub fn invoke_with_env(
 /// output rather than a parsed classification verdict (e.g. the QA-accuracy
 /// grader that answers and judges questions). Backend failures carry a stderr
 /// excerpt so quota/auth errors stay actionable.
+///
+/// Only the end of stdout says that free-form output is complete. Callers that
+/// can recognize a complete answer use [`invoke_for`].
 pub fn invoke_raw(backend: &Backend, prompt: &str, timeout: Duration) -> Result<String, LlmError> {
-    run_backend_raw(backend, prompt, timeout, &[])
+    invoke_for(backend, prompt, timeout, &|_| false)
+}
+
+/// [`invoke_raw`] for a caller that knows by `is_answer` whether stdout has a
+/// complete answer. That matters when the backend has ended and left a process
+/// behind that keeps stdout open past the time limit: without a complete answer
+/// this is a timeout, never a short output that looks like a decision.
+pub fn invoke_for(
+    backend: &Backend,
+    prompt: &str,
+    timeout: Duration,
+    is_answer: &dyn Fn(&str) -> bool,
+) -> Result<String, LlmError> {
+    run_backend_raw(backend, prompt, timeout, &[], is_answer)
 }
 
 /// Spawn the backend with the prompt on stdin and return its stdout on success.
@@ -255,6 +274,7 @@ fn run_backend_raw(
     prompt: &str,
     timeout: Duration,
     env: &[(&str, &str)],
+    is_answer: &dyn Fn(&str) -> bool,
 ) -> Result<String, LlmError> {
     if backend.argv.is_empty() {
         return Err(LlmError::Backend("empty backend argv".to_owned()));
@@ -290,7 +310,7 @@ fn run_backend_raw(
         });
     }
 
-    let output = wait_with_timeout(child, timeout)?;
+    let (output, complete) = wait_with_timeout(child, timeout)?;
     if !output.status.success() {
         // Surface a stderr excerpt: quota/auth failures from agent CLIs are
         // textual, and a bare exit code makes the doctor report unactionable.
@@ -301,7 +321,12 @@ fn run_backend_raw(
             format!("exit status {:?}: {stderr}", output.status.code())
         }));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    if complete || is_answer(&stdout) {
+        Ok(stdout)
+    } else {
+        Err(LlmError::Timeout)
+    }
 }
 
 /// Collapse backend stderr into a short single-line diagnostic excerpt.
@@ -320,49 +345,95 @@ fn stderr_excerpt(stderr: &[u8]) -> String {
     excerpt
 }
 
+/// Wait until the backend has ended and its output is complete, for at most
+/// `timeout` in all (and [`PIPE_GRACE`]). Also returns whether stdout ended.
+///
+/// Both pipes end only when every process that inherited them is gone, and a
+/// backend can leave one behind that keeps them open for good. So once the
+/// backend itself has ended, a pipe that is still open at the deadline is given
+/// up. Until then its end is awaited: a backend may hand its answer to a
+/// process that outlives it.
 fn wait_with_timeout(
     mut child: std::process::Child,
     timeout: Duration,
-) -> Result<std::process::Output, LlmError> {
+) -> Result<(std::process::Output, bool), LlmError> {
+    let deadline = Instant::now() + timeout;
     // Both pipes get dedicated reader threads so a backend that fills either
     // buffer cannot deadlock against the timeout poll below.
-    let stdout_reader = spawn_pipe_reader(child.stdout.take());
-    let stderr_reader = spawn_pipe_reader(child.stderr.take());
+    let stdout = PipeReader::spawn(child.stdout.take());
+    let stderr = PipeReader::spawn(child.stderr.take());
 
-    let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                // Kill the process group, not just the child. Agent CLIs can
-                // leave helper descendants holding stdout open after timeout.
+            Ok(None) if Instant::now() >= deadline => {
+                // Kill the process group, not just the child: agent CLIs leave
+                // helpers behind. One that moved to a group of its own survives
+                // and may hold the pipes, so the readers are not awaited.
                 unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
                 let _ = child.wait();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
                 return Err(LlmError::Timeout);
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(err) => return Err(LlmError::Backend(format!("wait: {err}"))),
         }
     };
-    Ok(std::process::Output {
+    let deadline = deadline.max(Instant::now() + PIPE_GRACE);
+    let (stdout, complete) = stdout.finish(deadline);
+    let (stderr, _) = stderr.finish(deadline);
+    let output = std::process::Output {
         status,
-        stdout: stdout_reader.join().unwrap_or_default(),
-        stderr: stderr_reader.join().unwrap_or_default(),
-    })
+        stdout,
+        stderr,
+    };
+    Ok((output, complete))
 }
 
-fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
-    pipe: Option<R>,
-) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || -> Vec<u8> {
-        let mut buffer = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut buffer);
-        }
-        buffer
-    })
+/// Least time for what a finished backend left in its pipes, when it ended just
+/// before the deadline.
+const PIPE_GRACE: Duration = Duration::from_secs(1);
+
+/// Collects one pipe on its own thread. The thread ends with the pipe, which
+/// can be later than anybody is interested in it.
+struct PipeReader {
+    output: Arc<Mutex<Vec<u8>>>,
+    ended: mpsc::Receiver<()>,
+}
+
+impl PipeReader {
+    fn spawn<R: Read + Send + 'static>(pipe: Option<R>) -> Self {
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let (sender, ended) = mpsc::channel();
+        let collected = Arc::clone(&output);
+        std::thread::spawn(move || {
+            if let Some(mut pipe) = pipe {
+                let mut chunk = [0; 8192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(count) => collected
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .extend_from_slice(&chunk[..count]),
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+            drop(sender);
+        });
+        Self { output, ended }
+    }
+
+    /// What has arrived when the pipe ends or at `deadline`, and whether it
+    /// ended.
+    fn finish(self, deadline: Instant) -> (Vec<u8>, bool) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        // Nothing is ever sent: the channel closes when the thread is done.
+        let ended = self.ended.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Disconnected);
+        let mut output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
+        (std::mem::take(&mut output), ended)
+    }
 }
 
 /// Extract and validate the first JSON verdict object found in backend stdout.
@@ -488,6 +559,7 @@ mod tests {
             "prompt",
             Duration::from_secs(10),
             &[(crate::hook::HOOK_ACTIVE_ENV, "0")],
+            &|_| false,
         )
         .expect("backend runs");
         assert_eq!(out, "1");
@@ -572,6 +644,90 @@ mod tests {
         );
 
         assert!(matches!(result, Err(LlmError::Timeout)));
+    }
+
+    /// A backend that runs `script`, which finds a scratch file in `$1`.
+    fn script_backend(script: &str, file: &Path) -> Backend {
+        Backend::command(vec![
+            "bash".to_owned(),
+            "-c".to_owned(),
+            script.to_owned(),
+            "backend".to_owned(),
+            file.to_str().expect("UTF-8 path").to_owned(),
+        ])
+    }
+
+    /// End the process whose id a script wrote to `file`.
+    fn stop_helper(file: &Path) {
+        let pid: i32 = fs::read_to_string(file)
+            .expect("helper id")
+            .trim()
+            .parse()
+            .expect("numeric helper id");
+        // SAFETY: the helper sleeps for a minute, so the id is still its own.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0, "no helper");
+    }
+
+    const VERDICT: &str = r#"{"kind": "incident", "confidence": "high"}"#;
+
+    #[test]
+    fn a_helper_that_keeps_the_pipes_open_does_not_hold_the_answer() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let pid = dir.path().join("pid");
+        let script = format!("sleep 60 & echo $! >\"$1\"; echo '{VERDICT}'");
+        let started = Instant::now();
+        let result = invoke(&script_backend(&script, &pid), "p", Duration::from_secs(10));
+        let elapsed = started.elapsed();
+        stop_helper(&pid);
+        assert_eq!(
+            result.expect("the answer of the backend").kind,
+            VerdictKind::Kind(note::MemoryKind::Incident)
+        );
+        assert!(elapsed < Duration::from_secs(45), "waited {elapsed:?}");
+    }
+
+    #[test]
+    fn output_that_is_not_complete_at_the_time_limit_is_a_timeout() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let pid = dir.path().join("pid");
+        let script = "sleep 60 & echo $! >\"$1\"; printf '{\"kind\": '";
+        let backend = script_backend(script, &pid);
+        let verdict = invoke(&backend, "p", Duration::from_secs(5));
+        stop_helper(&pid);
+        assert!(matches!(verdict, Err(LlmError::Timeout)), "{verdict:?}");
+        // Nothing but the end tells that free-form text is complete.
+        let raw = invoke_raw(&backend, "p", Duration::from_secs(5));
+        stop_helper(&pid);
+        assert!(matches!(raw, Err(LlmError::Timeout)), "{raw:?}");
+    }
+
+    #[test]
+    fn an_answer_that_a_helper_writes_after_the_backend_ended_still_counts() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let script = format!("(sleep 2; echo '{VERDICT}') & exit 0");
+        let result = invoke(
+            &script_backend(&script, &dir.path().join("unused")),
+            "p",
+            Duration::from_secs(60),
+        );
+        assert_eq!(
+            result.expect("the answer of the helper").kind,
+            VerdictKind::Kind(note::MemoryKind::Incident)
+        );
+    }
+
+    #[test]
+    fn a_timeout_does_not_wait_for_a_helper_in_another_process_group() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let pid = dir.path().join("pid");
+        // Job control gives the helper a group that the timeout does not kill.
+        let script = "set -m; sleep 60 & echo $! >\"$1\"; wait";
+        let started = Instant::now();
+        let result = invoke(&script_backend(script, &pid), "p", Duration::from_secs(10));
+        let elapsed = started.elapsed();
+        stop_helper(&pid);
+        assert!(matches!(result, Err(LlmError::Timeout)), "{result:?}");
+        assert!(elapsed < Duration::from_secs(45), "waited {elapsed:?}");
     }
 
     #[test]
