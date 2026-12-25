@@ -915,7 +915,7 @@ fn run_write_memory(
         &context,
         store_config,
         args.allow_secret_write,
-        &args.text,
+        &detect_in_write(&args, project_id.as_deref()),
     )?;
     let created_at = OffsetDateTime::now_utc();
     let host_id = resolve_host_id(&config);
@@ -2270,24 +2270,42 @@ fn resolve_host_id(config: &Config) -> String {
     system_hostname().unwrap_or_else(|| "unknown-host".to_owned())
 }
 
+/// Detectors that match the body of a write or its free metadata, which is
+/// stored, searched, and synced next to the body.
+fn detect_in_write(args: &WriteMemoryArgs, project_id: Option<&str>) -> BTreeSet<String> {
+    let metadata = [
+        args.subject.as_deref(),
+        args.source_kind.as_deref(),
+        args.source_ref.as_deref(),
+        project_id,
+    ];
+    metadata
+        .into_iter()
+        .flatten()
+        .chain(args.tags.iter().map(String::as_str))
+        .flat_map(secret::detect_in_label)
+        .chain(secret::detect(&args.text))
+        .map(|finding| finding.detector_id)
+        .collect()
+}
+
 fn validate_secret_write(
     config: &Config,
     context: &CliContext,
     store: &StoreConfig,
     allow_secret_write: bool,
-    text: &str,
+    detector_ids: &BTreeSet<String>,
 ) -> Result<()> {
-    let findings = secret::detect(text);
-    if findings.is_empty() {
+    if detector_ids.is_empty() {
         return Ok(());
     }
 
     // Detector ids are safe to print; matched values are intentionally not part
     // of `SecretFinding` so command errors, hook JSON, and transcripts do not
     // re-leak the material the guard is trying to protect.
-    let detector_ids = findings
+    let detector_ids = detector_ids
         .iter()
-        .map(|finding| finding.detector_id.as_str())
+        .map(String::as_str)
         .collect::<Vec<_>>()
         .join(",");
     if !allow_secret_write {
