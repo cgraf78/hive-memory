@@ -2086,7 +2086,7 @@ fn prompt_query(prompt: &str, path_hint: Option<&str>) -> PromptQuery {
     // Normalize only after the shared detectors inspect the original spelling:
     // lowercasing hides AWS key shapes, and punctuation removal can hide an
     // assignment. Unusable clears an old topic rather than inheriting it.
-    if !hive_memory::secret::detect(prompt).is_empty() {
+    if !hive_memory::secret::detect_in_prompt(prompt).is_empty() {
         return PromptQuery::Unusable;
     }
     let mut code_terms = Vec::new();
@@ -2666,6 +2666,16 @@ mod tests {
         let too_big = select(&out, false, &[], Some(out.markdown.len() - 1));
         assert!(!too_big.emitted);
         assert_eq!(too_big.over_budget, 1);
+    }
+
+    /// Pasted output has names such as `next_token`; the prompt is still usable.
+    #[test]
+    fn prompt_with_an_everyday_token_name_keeps_its_recall() {
+        let query = |suffix| {
+            prompt_recall_query(&format!("Restart the otter database. {suffix}"), None).is_some()
+        };
+        assert!(query("next_token: page2of10items"));
+        assert!(!query("password: hunter22"));
     }
 
     #[test]

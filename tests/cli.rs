@@ -130,6 +130,19 @@ fn wait_for_refreshed_receipts(state_file: &std::path::Path, count: usize) -> St
     );
 }
 
+fn files_below(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).expect("read directory") {
+        let path = entry.expect("directory entry").path();
+        if path.is_dir() {
+            files.extend(files_below(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
+}
+
 fn make_file_stale(path: &std::path::Path) {
     let old = SystemTime::now()
         .checked_sub(Duration::from_secs(25 * 60 * 60))
@@ -2635,6 +2648,42 @@ fn remember_refuses_likely_secret_without_echoing_value() {
         .stderr(predicate::str::contains("\"code\": \"privacy_refusal\""))
         .stderr(predicate::str::contains("detectors: secret-assignment"))
         .stderr(predicate::str::contains(secret_value).not());
+}
+
+/// Metadata is stored, searched, and synced like the body.
+#[test]
+fn remember_refuses_credentials_in_metadata() {
+    let dir = temp_dir("remember-secret-metadata");
+    let config = dir.join("config.toml");
+    let personal = dir.join("personal");
+    write_config(&config, &personal, &dir.join("work"));
+    init_store(&personal, "personal");
+    // Joined at run time, so that no scanner reads this file as a leak.
+    let token = ["xox", "b-1234567890-a1B2c3D4e5F6g7H8"].concat();
+
+    for flag in [
+        "--subject",
+        "--tags",
+        "--source-kind",
+        "--source-ref",
+        "--project-id",
+    ] {
+        cargo_bin_cmd!("hm")
+            .args(["--config", config.to_str().expect("utf8 config")])
+            .args(["remember", "--text", "Otters hold hands.", flag, &token])
+            .assert()
+            .code(4)
+            .stderr(predicate::str::contains("detectors: service-token"))
+            .stderr(predicate::str::contains(&token).not());
+    }
+    cargo_bin_cmd!("hm")
+        .env("HIVE_MEMORY_PROJECT_ID", &token)
+        .args(["--config", config.to_str().expect("utf8 config")])
+        .args(["remember", "--text", "Otters hold hands."])
+        .assert()
+        .code(4);
+    let written = files_below(&personal.join("inbox"));
+    assert!(written.is_empty(), "{written:?}");
 }
 
 #[test]

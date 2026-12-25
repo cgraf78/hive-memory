@@ -146,7 +146,7 @@ impl RecallTopic {
         !self.query.trim().is_empty()
             && self.query.len() <= RECALL_TOPIC_MAX_BYTES
             && self.query.split_whitespace().count() <= RECALL_TOPIC_MAX_TERMS
-            && crate::secret::detect(&self.query).is_empty()
+            && crate::secret::detect_in_prompt(&self.query).is_empty()
     }
 }
 

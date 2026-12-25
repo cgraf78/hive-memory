@@ -1043,6 +1043,17 @@ Input rules:
   (`privacy_refusal`) by default. The refusal message should say that Hive
   Memory does not store secrets by default and should include only detector IDs,
   not the matched secret text.
+- For `hm remember` and `hm note`, the detectors read the body and the free
+  metadata: subject, tags, source kind and reference, and project id. Metadata is
+  too short for assignments: "Password: rotation policy" is a title.
+- Service tokens are recognized by the fixed prefix of their service and a
+  generated-looking rest, web tokens by their encoded JSON parts, webhook URLs
+  by their path, and URLs by a password before the host. A prefix named in prose
+  and a placeholder are not refused.
+- Names that end in an everyday word, such as `*_token` or `passphrase`, count
+  only with a value that has an unbroken run of at least 12 letters and digits
+  and is neither a path, a URL, nor code. A refused memory is lost, so these err
+  on the side of accepting. They do not make a prompt unusable for recall.
 - Assignment-style detection examines credential-named assignment targets
   immediately before `=` or `:`, including sigils, indexing, quoted configuration
   keys, and assignments embedded in prose or later on the same line. Earlier
