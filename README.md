@@ -434,8 +434,9 @@ Read the `--scan` fields only when `store_scanned` is true.
 ### Offline writes and the outbox
 
 When offline fallback is enabled and a target store is temporarily unavailable,
-writes are queued under `data_dir/outbox` instead of being lost. Flush them when
-the store is reachable again:
+writes are queued under `data_dir/outbox` instead of being lost. Agent hooks
+publish them in the background once the store is reachable again. Without hooks,
+or to see why an item stays queued, run it yourself:
 
 ```sh
 hm refresh                              # rebuild local indexes/state

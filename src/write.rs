@@ -727,4 +727,19 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).expect("read final"), "existing");
         assert!(temp.is_file());
     }
+
+    /// A partial final file would look like a published note to every reader.
+    #[test]
+    fn failed_copy_leaves_no_final_file() {
+        let dir = temp_dir("failed-copy");
+        // Opening a directory works, reading from it does not.
+        let source = dir.join("source");
+        fs::create_dir_all(&source).expect("create source");
+        let target = dir.join("final.md");
+
+        copy_temp_create_new(&source, &target, &AtomicWriteOptions::default())
+            .expect_err("reading a directory must fail");
+
+        assert!(!target.exists());
+    }
 }

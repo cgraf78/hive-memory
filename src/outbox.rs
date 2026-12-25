@@ -8,13 +8,15 @@
 //! is the safety check that prevents a later alias/path change from publishing
 //! memory into the wrong hive.
 
-use crate::{config, event, note, store, write};
+use crate::{config, event, id, note, store, write};
+use fs4::{FileExt, TryLockError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{self, Display};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 
 /// Outbox metadata schema supported by this build.
@@ -78,8 +80,16 @@ pub struct OutboxMeta {
 pub struct FlushInput<'a> {
     /// Durable tool data directory containing `outbox/`.
     pub data_dir: &'a Path,
+    /// Local state directory for the lock that keeps two flushes apart.
+    pub state_dir: &'a Path,
     /// Configured stores keyed by local alias.
     pub stores: &'a BTreeMap<String, config::StoreConfig>,
+    /// Flush only items queued for this store alias; others are not reported.
+    pub only_store: Option<&'a str>,
+    /// How long to wait while another process on this host flushes.
+    pub lock_wait: Duration,
+    /// Start no further item after this moment; the rest stays pending.
+    pub deadline: Option<Instant>,
     /// Host id used for the per-store archive path.
     ///
     /// This is not an authorization or ownership check. It only partitions
@@ -199,6 +209,18 @@ pub struct FlushReport {
     pub pending: usize,
     /// Per-item results in deterministic scan order.
     pub items: Vec<FlushItemReport>,
+}
+
+impl FlushReport {
+    /// Join the report of a flush of another store.
+    pub fn add(&mut self, other: Self) {
+        self.flushed += other.flushed;
+        self.skipped += other.skipped;
+        self.failed += other.failed;
+        self.unbound += other.unbound;
+        self.pending += other.pending;
+        self.items.extend(other.items);
+    }
 }
 
 /// Result for one outbox item.
@@ -504,6 +526,11 @@ pub fn bind_item(input: BindInput<'_>) -> Result<BindReport, OutboxError> {
 /// so hook-time refresh can run safely when a user is away from one of their
 /// store locations.
 ///
+/// The outbox is host-local, so a host-local lock is enough to run a single
+/// flush per store at a time. Recovery from a killed flush relies on it: without
+/// it, a half-written final file could belong to a flush that is still copying.
+/// Each store has its own lock, because a flush can hang on its mount.
+///
 /// A single corrupt or unwritable item must never strand the rest of the queue:
 /// the outbox exists precisely to preserve offline writes, so every recoverable
 /// per-item problem (unparsable metadata, payload I/O failure, archive write
@@ -518,21 +545,113 @@ pub fn flush(input: FlushInput<'_>) -> Result<FlushReport, OutboxError> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(report),
         Err(err) => return Err(io_error("scan outbox", &outbox_root, err)),
     };
-
+    let mut by_store = BTreeMap::<String, Vec<PathBuf>>::new();
     for item_dir in item_dirs {
-        let item = flush_item(&input, &item_dir);
-        match item.result.as_str() {
-            "flushed" => report.flushed += 1,
-            "skipped" => report.skipped += 1,
-            "failed" => report.failed += 1,
-            "unbound" => report.unbound += 1,
-            "pending" => report.pending += 1,
-            _ => {}
+        let store = item_store(&item_dir);
+        if input.only_store.is_none_or(|only| only == store) {
+            by_store.entry(store).or_default().push(item_dir);
         }
-        report.items.push(item);
+    }
+
+    // One wait for all stores: several hanging flushes must not add up.
+    let lock_deadline = Instant::now() + input.lock_wait;
+    for (store, item_dirs) in by_store {
+        let lock = wait_for_flush_lock(input.state_dir, &store, lock_deadline);
+        for item_dir in item_dirs {
+            let item = if lock.is_none() {
+                deferred_item(&item_dir, "another flush is running on this machine")
+            } else if input.deadline.is_some_and(|end| Instant::now() >= end) {
+                deferred_item(&item_dir, "no time left in this run")
+            } else {
+                flush_item(&input, &item_dir)
+            };
+            match item.result.as_str() {
+                "flushed" => report.flushed += 1,
+                "skipped" => report.skipped += 1,
+                "failed" => report.failed += 1,
+                "unbound" => report.unbound += 1,
+                "pending" => report.pending += 1,
+                _ => {}
+            }
+            report.items.push(item);
+        }
     }
 
     Ok(report)
+}
+
+/// Held local lock that keeps two flushes of one store apart.
+///
+/// Empty where no lock can be made, for example with a read-only state
+/// directory. Such a flush runs all the same, as queued memories matter more:
+/// two flushes at once at worst publish the same bytes twice.
+struct FlushLock {
+    file: Option<File>,
+}
+
+impl Drop for FlushLock {
+    fn drop(&mut self) {
+        if let Some(file) = &self.file {
+            let _ = FileExt::unlock(file);
+        }
+    }
+}
+
+/// Lock path for flushes of one store, outside the outbox so that nothing
+/// mistakes it for an item.
+pub fn flush_lock_path(state_dir: &Path, store: &str) -> PathBuf {
+    state_dir
+        .join("locks")
+        .join("outbox-flush")
+        .join(format!("{}.lock", id::sanitize_component(store)))
+}
+
+/// Take the flush lock, or return `None` when another flush keeps it until
+/// `deadline`.
+///
+/// The system drops the lock with its process, so a killed flush blocks nobody.
+fn wait_for_flush_lock(state_dir: &Path, store: &str, deadline: Instant) -> Option<FlushLock> {
+    let path = flush_lock_path(state_dir, store);
+    if let Some(parent) = path.parent() {
+        // Opening the file reports the failure as well.
+        let _ = fs::create_dir_all(parent);
+    }
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+    else {
+        return Some(FlushLock { file: None });
+    };
+    loop {
+        match FileExt::try_lock(&file) {
+            Ok(()) => return Some(FlushLock { file: Some(file) }),
+            Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(25)),
+            Err(TryLockError::Error(_)) => return Some(FlushLock { file: None }),
+        }
+    }
+}
+
+/// Store alias an item belongs to: its metadata, or its directory when unreadable.
+fn item_store(item_dir: &Path) -> String {
+    match read_meta(&item_dir.join("meta.toml")) {
+        Ok(meta) => meta.store,
+        Err(_) => path_item_report(item_dir, "", "").store,
+    }
+}
+
+/// Report one item that this run leaves in the queue untouched.
+fn deferred_item(item_dir: &Path, message: &str) -> FlushItemReport {
+    match read_meta(&item_dir.join("meta.toml")) {
+        Ok(meta) if meta.state == OutboxState::Unbound => {
+            item_report(&meta, "unbound", "item requires explicit binding")
+        }
+        Ok(meta) => item_report(&meta, "pending", message),
+        Err(_) => path_item_report(item_dir, "pending", message),
+    }
 }
 
 /// One outbox payload prepared for read-path visibility.
@@ -666,6 +785,7 @@ fn flush_item(input: &FlushInput<'_>, item_dir: &Path) -> FlushItemReport {
                 .map(|exists| !exists)
                 .unwrap_or(false)
             {
+                remove_leftover_dir(item_dir);
                 return path_item_report(
                     item_dir,
                     "skipped",
@@ -722,6 +842,7 @@ fn flush_item(input: &FlushInput<'_>, item_dir: &Path) -> FlushItemReport {
         &store_config.root,
         &meta.final_note_path,
         &meta.note_sha256,
+        |existing| note::parse_note(existing).is_ok_and(|note| note.front_matter.id == meta.id),
         &input.options,
     ) {
         Ok(result) => result,
@@ -733,6 +854,7 @@ fn flush_item(input: &FlushInput<'_>, item_dir: &Path) -> FlushItemReport {
             &store_config.root,
             path,
             hash,
+            |existing| event::parse_event(existing).is_ok_and(|event| event.id == meta.id),
             &input.options,
         ) {
             Ok(result) => Some(result),
@@ -761,7 +883,18 @@ fn flush_item(input: &FlushInput<'_>, item_dir: &Path) -> FlushItemReport {
     if let Err(err) = write_archive(input, &store_config.root, item_dir, &meta) {
         return item_report(&meta, "failed", err.to_string());
     }
-    match fs::remove_dir_all(item_dir) {
+    // The queued copy may be the only one: if the mount went away after the
+    // identity check above, the writes landed in a plain folder on local disk.
+    if !store::read_manifest(&store_config.root)
+        .is_ok_and(|manifest| manifest.store.id == expected_store_id)
+    {
+        return item_report(
+            &meta,
+            "pending",
+            "target store went away while the item was published",
+        );
+    }
+    match remove_item(item_dir) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return item_report(&meta, "skipped", "item already removed by another flush");
@@ -794,25 +927,94 @@ enum PublishResult {
     Conflict,
 }
 
+/// Remove the empty directory that a flush killed at its last step left.
+///
+/// A writer that queues a memory right now has an empty directory, too. It
+/// fills it within moments, so only one left alone for a while is a leftover.
+fn remove_leftover_dir(item_dir: &Path) {
+    let abandoned = fs::metadata(item_dir)
+        .and_then(|metadata| metadata.modified())
+        .is_ok_and(|modified| {
+            modified
+                .elapsed()
+                .is_ok_and(|age| age > Duration::from_secs(60))
+        });
+    if abandoned {
+        // Refuses a directory that is not empty.
+        let _ = fs::remove_dir(item_dir);
+    }
+}
+
+/// Remove a published item so that an interruption leaves it recoverable.
+///
+/// The metadata goes last: with it, the next flush can tell that the payloads
+/// are published; without it, a leftover payload could never be placed.
+fn remove_item(item_dir: &Path) -> std::io::Result<()> {
+    for name in ["note.md", "event.json"] {
+        match fs::remove_file(item_dir.join(name)) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+    }
+    fs::remove_dir_all(item_dir)
+}
+
+/// Publish one payload, or finish what a killed flush left half done.
+///
+/// `is_record` tells whether existing bytes are a complete copy of this record.
+/// A record may be rewritten after it was published (retag, classification);
+/// the store's version is then newer than the queued one and must stay.
 fn publish_payload(
     source: &Path,
     store_root: &Path,
     final_relative_path: &str,
     expected_hash: &str,
+    is_record: impl Fn(&str) -> bool,
     options: &write::AtomicWriteOptions,
 ) -> Result<PublishResult, OutboxError> {
-    let contents = fs::read(source).map_err(|err| io_error("read outbox payload", source, err))?;
+    let relative = validate_relative_path(final_relative_path)?;
+    let final_path = store_root.join(relative);
+    let is_published = |existing: &[u8]| {
+        sha256(existing) == expected_hash || std::str::from_utf8(existing).is_ok_and(&is_record)
+    };
+    let contents = match fs::read(source) {
+        Ok(contents) => contents,
+        // Killed while it removed the item: the payload is published already.
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                && fs::read(&final_path).is_ok_and(|existing| is_published(&existing)) =>
+        {
+            return Ok(PublishResult::AlreadyPresent);
+        }
+        Err(err) => return Err(io_error("read outbox payload", source, err)),
+    };
     let actual_hash = sha256(&contents);
     if actual_hash != expected_hash {
         return Ok(PublishResult::HashMismatch);
     }
-    let relative = validate_relative_path(final_relative_path)?;
-    let final_path = store_root.join(relative);
     // The payload hash check happens before the final-path collision check so a
     // corrupted outbox file cannot be mistaken for "already present" just
     // because the destination currently contains valid bytes from another run.
     match fs::read(&final_path) {
-        Ok(existing) if sha256(&existing) == expected_hash => Ok(PublishResult::AlreadyPresent),
+        // Where hard links are refused, publishing copies into the final file.
+        // A kill during that copy leaves the beginning of this payload, maybe
+        // nothing. Check this first: a cut note can still parse as a note.
+        Ok(existing) if existing.len() < contents.len() && contents.starts_with(&existing) => {
+            // Whole lines of this very record: somebody may have shortened it
+            // after it was published. Keep both versions, as for any conflict.
+            if existing.ends_with(b"\n") && is_published(&existing) {
+                return Ok(PublishResult::Conflict);
+            }
+            write::write_atomic(&final_path, &contents, options).map_err(|err| {
+                OutboxError::Io {
+                    action: "complete final payload",
+                    path: final_path,
+                    message: err.to_string(),
+                }
+            })?;
+            Ok(PublishResult::Written)
+        }
+        Ok(existing) if is_published(&existing) => Ok(PublishResult::AlreadyPresent),
         Ok(_) => Ok(PublishResult::Conflict),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             match write::write_atomic_create_new(&final_path, &contents, options) {
@@ -1228,6 +1430,7 @@ mod tests {
             &store_root,
             relative,
             &expected_hash,
+            |_| false,
             &write::AtomicWriteOptions::default(),
         )
         .expect("matching content must not error");
@@ -1253,6 +1456,7 @@ mod tests {
             &store_root,
             relative,
             &expected_hash,
+            |_| false,
             &write::AtomicWriteOptions::default(),
         )
         .expect("conflict is a reported result, not a hard error");
@@ -1274,6 +1478,7 @@ mod tests {
             &store_root,
             relative,
             &expected_hash,
+            |_| false,
             &write::AtomicWriteOptions::default(),
         )
         .expect("clean write must succeed");
@@ -1405,6 +1610,81 @@ mod tests {
             "{:?}",
             report.warnings
         );
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    /// Flush `data_dir` without any configured store: a processed item then
+    /// fails, so `pending` can only mean that the run left it alone.
+    fn flush_unconfigured(
+        data_dir: &Path,
+        store: Option<&str>,
+        deadline: Option<Instant>,
+    ) -> FlushReport {
+        flush(FlushInput {
+            data_dir,
+            state_dir: &data_dir.join("state"),
+            stores: &BTreeMap::new(),
+            only_store: store,
+            lock_wait: Duration::ZERO,
+            deadline,
+            host_id: "test-host",
+            options: write::AtomicWriteOptions::default(),
+        })
+        .expect("flush")
+    }
+
+    /// Two flushes at once could mistake each other's copy for a leftover.
+    #[test]
+    fn flush_leaves_the_queue_to_a_running_flush() {
+        let data_dir = pending_fixture("locked");
+        enqueue_note(&data_dir, "personal", "item", b"note");
+        enqueue_note(&data_dir, "other", "item-other", b"note");
+        let lock = wait_for_flush_lock(&data_dir.join("state"), "personal", Instant::now())
+            .expect("free lock");
+
+        // A flush that hangs on one mount must not hold up the other stores.
+        let report = flush_unconfigured(&data_dir, None, None);
+        assert_eq!((report.pending, report.failed), (1, 1), "{report:?}");
+
+        drop(lock);
+        let report = flush_unconfigured(&data_dir, None, None);
+        assert_eq!((report.pending, report.failed), (0, 2), "{report:?}");
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn flush_starts_no_item_after_its_deadline() {
+        let data_dir = pending_fixture("deadline");
+        enqueue_note(&data_dir, "personal", "item", b"note");
+
+        let report = flush_unconfigured(&data_dir, None, Some(Instant::now()));
+
+        assert_eq!((report.pending, report.failed), (1, 0), "{report:?}");
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn flush_of_one_store_ignores_items_of_others() {
+        let data_dir = pending_fixture("one-store");
+        enqueue_note(&data_dir, "personal", "item", b"note");
+        enqueue_note(&data_dir, "other", "item-other", b"note");
+
+        let report = flush_unconfigured(&data_dir, Some("other"), None);
+
+        assert_eq!(report.items.len(), 1, "{report:?}");
+        assert_eq!(report.items[0].id, "item-other");
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    /// An empty queue is the normal case on every refresh: it must stay free.
+    #[test]
+    fn flush_without_items_takes_no_lock() {
+        let data_dir = pending_fixture("no-items");
+        fs::create_dir_all(data_dir.join("outbox/personal")).expect("create empty queue");
+
+        flush_unconfigured(&data_dir, None, None);
+
+        assert!(!data_dir.join("state").exists());
         let _ = fs::remove_dir_all(&data_dir);
     }
 }
