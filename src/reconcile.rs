@@ -80,12 +80,7 @@ pub fn decision_prompt(candidate: &str, existing: &[ExistingMemory]) -> String {
 /// parse defaults to ADD — the conservative choice that never mutates an
 /// existing record.
 pub fn parse_operation(stdout: &str, valid_ids: &[String]) -> Operation {
-    let Some(start) = stdout.find('{') else {
-        return Operation::Add;
-    };
-    let mut stream =
-        serde_json::Deserializer::from_str(&stdout[start..]).into_iter::<serde_json::Value>();
-    let Some(Ok(value)) = stream.next() else {
+    let Some(value) = decision_object(stdout) else {
         return Operation::Add;
     };
     let op = value
@@ -117,6 +112,15 @@ pub fn parse_operation(stdout: &str, valid_ids: &[String]) -> Operation {
     }
 }
 
+/// The first JSON object in `stdout`, if it is there in full.
+fn decision_object(stdout: &str) -> Option<serde_json::Value> {
+    let start = stdout.find('{')?;
+    serde_json::Deserializer::from_str(&stdout[start..])
+        .into_iter::<serde_json::Value>()
+        .next()?
+        .ok()
+}
+
 /// Ask the backend to reconcile `candidate` against `existing` memories.
 pub fn reconcile(
     backend: &Backend,
@@ -124,7 +128,10 @@ pub fn reconcile(
     existing: &[ExistingMemory],
     timeout: Duration,
 ) -> Result<Operation, LlmError> {
-    let raw = llm::invoke_raw(backend, &decision_prompt(candidate, existing), timeout)?;
+    let prompt = decision_prompt(candidate, existing);
+    let raw = llm::invoke_for(backend, &prompt, timeout, &|stdout| {
+        decision_object(stdout).is_some_and(|value| value.get("op").is_some())
+    })?;
     let valid_ids: Vec<String> = existing.iter().map(|memory| memory.id.clone()).collect();
     Ok(parse_operation(&raw, &valid_ids))
 }
@@ -200,6 +207,15 @@ mod tests {
         );
         // Output that does not parse defaults to the non-mutating ADD.
         assert_eq!(parse_operation("no json", &ids()), Operation::Add);
+    }
+
+    #[test]
+    fn reconcile_does_not_take_an_unfinished_decision_for_add() {
+        // The process that writes the decision is slower than the time limit.
+        let script = "(sleep 20; echo '\"NOOP\"}') & printf '{\"op\": '";
+        let backend = Backend::command(["bash", "-c", script].map(str::to_owned).to_vec());
+        let decision = reconcile(&backend, "fact", &existing(), Duration::from_secs(3));
+        assert!(matches!(decision, Err(LlmError::Timeout)), "{decision:?}");
     }
 
     #[test]

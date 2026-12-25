@@ -52,15 +52,8 @@ pub fn extraction_prompt(conversation: &str) -> String {
 /// and reads exactly one JSON value from there, ignoring any trailing output.
 /// Non-string array elements are dropped rather than failing the whole parse.
 pub fn parse_candidates(stdout: &str) -> Vec<String> {
-    let Some(start) = stdout.find('[') else {
-        return Vec::new();
-    };
-    let mut stream =
-        serde_json::Deserializer::from_str(&stdout[start..]).into_iter::<serde_json::Value>();
-    let Some(Ok(serde_json::Value::Array(items))) = stream.next() else {
-        return Vec::new();
-    };
-    items
+    answer_array(stdout)
+        .unwrap_or_default()
         .into_iter()
         .filter_map(|item| match item {
             serde_json::Value::String(text) => Some(text.trim().to_owned()),
@@ -68,6 +61,17 @@ pub fn parse_candidates(stdout: &str) -> Vec<String> {
         })
         .filter(|text| !text.is_empty())
         .collect()
+}
+
+/// The JSON array in `stdout`, if it is there in full.
+fn answer_array(stdout: &str) -> Option<Vec<serde_json::Value>> {
+    let start = stdout.find('[')?;
+    let mut stream =
+        serde_json::Deserializer::from_str(&stdout[start..]).into_iter::<serde_json::Value>();
+    match stream.next() {
+        Some(Ok(serde_json::Value::Array(items))) => Some(items),
+        _ => None,
+    }
 }
 
 /// Filter candidates to those safe and sensible to stage.
@@ -100,7 +104,10 @@ pub fn extract(
     conversation: &str,
     timeout: Duration,
 ) -> Result<Vec<String>, LlmError> {
-    let raw = llm::invoke_raw(backend, &extraction_prompt(conversation), timeout)?;
+    let prompt = extraction_prompt(conversation);
+    let raw = llm::invoke_for(backend, &prompt, timeout, &|stdout| {
+        answer_array(stdout).is_some()
+    })?;
     Ok(filter_candidates(parse_candidates(&raw)))
 }
 
@@ -156,6 +163,15 @@ mod tests {
             "deploy key is AKIAIOSFODNN7EXAMPLE".to_owned(),
         ]);
         assert_eq!(kept, vec!["user prefers tabs".to_owned()]);
+    }
+
+    #[test]
+    fn extract_does_not_take_an_unfinished_answer_for_an_empty_one() {
+        // The process that writes the rest is slower than the time limit.
+        let script = "(sleep 20; echo '\"uses rust\"]') & printf '['";
+        let backend = Backend::command(["bash", "-c", script].map(str::to_owned).to_vec());
+        let facts = extract(&backend, "user: I use rust", Duration::from_secs(3));
+        assert!(matches!(facts, Err(LlmError::Timeout)), "{facts:?}");
     }
 
     #[test]
