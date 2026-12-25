@@ -704,6 +704,24 @@ store identity unknown, manual reconciliation required).
 with the same hash, mark flushed; if it exists with a different hash, refuse and
 report a conflict.
 
+A flush may be killed at any step, so the next one finishes its work:
+
+- a final file that is a strict prefix of the payload is an interrupted copy and
+  is replaced atomically with the full payload. One that parses completely and
+  ends with a whole line may have been shortened on purpose: it is a conflict.
+- a final file that parses completely and carries the item's id was published
+  and then rewritten (retag, classification). The store's version stays and the
+  item counts as already present.
+- a payload missing from the outbox counts as already present when its final
+  file is one of the above or has the recorded hash; otherwise the item fails.
+  Items are removed payloads first, metadata last.
+
+A host-local lock per store under `state_dir/locks` runs a single flush at a
+time; a flush that does not get it leaves the store's items `pending`. Where the
+lock file cannot be made, a flush runs without. The store identity is checked
+again before an item leaves the outbox, because a mount that went away
+in between leaves the published files in a plain local folder.
+
 Outbox archive: when an outbox item is successfully flushed AND the active
 store root is reachable, `hm flush` writes a snapshot copy under
 `<store-root>/.outbox-archive/<host-id>/<YYYY-MM-DD>/<id>/` containing the
@@ -1432,6 +1450,8 @@ Behavior:
   conflicts with recorded outbox metadata.
 - does NOT auto-flush items with `state = "unbound"`. They require
   `hm flush --bind <outbox-id> --store <name>` to reconcile.
+- waits a few seconds for another flush on the same host, then reports its items
+  as pending.
 
 Output:
 
@@ -2126,7 +2146,10 @@ How v1 hits the budget:
 - session-start first reuses an exact rendered snapshot whose key includes the
   configured store root. A projection hit renders locally and writes that
   snapshot for later invocations; a local miss returns empty immediately.
-- stale or missing projections schedule a bounded, detached, index-only refresh.
+- stale or missing projections schedule a bounded, detached refresh. After the
+  index and the receipts are done, it publishes the outbox items of its store,
+  then those of other stores, each store for a limited time, and indexes what it
+  published. An item that cannot be published stays queued.
   Periodic no-write refreshes validate a fresh projection without reparsing all
   notes; explicit and receipt-driven refreshes retain the full canonical parse.
   No-op refreshes preserve the existing generation and rendered-cache validity.
@@ -2632,6 +2655,9 @@ Test categories per module:
   reads; never-seen stores become unbound.
 - Flush idempotency on same-hash collision (mark flushed).
 - Flush refuses on different-hash collision (report conflict).
+- Flush resumes after a kill at any step, and keeps an item whose payloads could
+  not be written or whose store went away meanwhile.
+- Detached hook refreshes publish the outbox once the store is back.
 - Flush respects manifest identity check; no `--force` bypass.
 - `hm refresh` runs flush and affected-index refresh in that order.
 - `hm refresh` skips expensive work when hook/session write receipts have not

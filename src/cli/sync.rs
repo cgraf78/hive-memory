@@ -8,9 +8,18 @@ use anyhow::Result;
 use clap::{Args, Subcommand};
 use hive_memory::config::Config;
 use hive_memory::{hook as memory_hook, index, outbox, path as memory_path, write};
+use std::time::{Duration, Instant};
 
-/// Hard ceiling for disposable detached refresh children.
+/// Hard ceiling for detached refresh children. They may be killed at any time:
+/// indexes are disposable, and `outbox::flush` resumes its own half-done work.
 pub(super) const BACKGROUND_REFRESH_WATCHDOG_SECS: u64 = 300;
+
+/// Time a detached refresh may spend on starting queued items of one store.
+/// Each item costs several syncs on the mount; the index must get its turn.
+const BACKGROUND_FLUSH_BUDGET: Duration = Duration::from_secs(60);
+
+/// How long an explicit flush waits for one that already runs on this host.
+const FOREGROUND_FLUSH_WAIT: Duration = Duration::from_secs(5);
 const INCOMPLETE_REFRESH_RETRY_SECS: u64 = 15 * 60;
 use serde::Serialize;
 
@@ -38,7 +47,7 @@ pub(crate) struct RefreshArgs {
     /// Run even when future receipt tracking would otherwise skip work.
     #[arg(long)]
     force: bool,
-    /// Refresh only disposable indexes in a bounded detached child.
+    /// Publish queued offline writes and refresh indexes in a bounded detached child.
     #[arg(long, hide = true)]
     background: bool,
     /// Emit machine-readable output.
@@ -101,6 +110,14 @@ impl RefreshReport {
     pub(crate) fn record_receipts(&mut self, count: usize) {
         self.write_receipts = count;
     }
+
+    fn record_flush(&mut self, flush: &outbox::FlushReport) {
+        self.flushed = flush.flushed;
+        self.skipped = flush.skipped;
+        self.failed = flush.failed;
+        self.unbound = flush.unbound;
+        self.pending = flush.pending;
+    }
 }
 
 pub(crate) fn run_outbox(command: OutboxCommand, context: CliContext) -> Result<()> {
@@ -112,8 +129,8 @@ pub(crate) fn run_outbox(command: OutboxCommand, context: CliContext) -> Result<
 pub(crate) fn run_refresh(args: RefreshArgs, context: CliContext) -> Result<()> {
     if args.background {
         // A blocked FUSE syscall cannot be cancelled safely in-process. Keep a
-        // detached refresh bounded by terminating the disposable child; the
-        // already-published local projection remains valid and atomic.
+        // detached refresh bounded by terminating the child; the published
+        // local projection stays valid, and a killed flush is resumable.
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_secs(
                 BACKGROUND_REFRESH_WATCHDOG_SECS,
@@ -185,22 +202,46 @@ pub(crate) fn run_refresh(args: RefreshArgs, context: CliContext) -> Result<()> 
         }
     }
 
+    let refreshed = refresh_and_record(&args, &config, &context, receipt_cursor, refresh_lock);
+    if !args.background {
+        return emit_refresh_report(&refreshed?, &args);
+    }
+    // Hooks are what publishes offline writes once the store is back: without
+    // this, a memory queued on this machine reaches neither context nor peers. It
+    // comes after everything this session waits for, because the mount of another
+    // store may hang until the watchdog ends this child. A broken index or store
+    // is no reason to keep the writes of the others.
+    let flush = publish_queued(&config, context.store.as_deref());
+    let mut report = refreshed?;
+    report.record_flush(&flush);
+    emit_refresh_report(&report, &args)
+}
+
+/// Refresh the indexes and record which write receipts of this session they
+/// cover. The lock is held until that is known.
+fn refresh_and_record(
+    args: &RefreshArgs,
+    config: &Config,
+    context: &CliContext,
+    receipt_cursor: Option<RefreshReceiptCursor>,
+    refresh_lock: Option<memory_hook::RefreshLock>,
+) -> Result<RefreshReport> {
     let use_fresh_index = args.background
         && receipt_cursor
             .as_ref()
             .is_none_or(|cursor| cursor.unrefreshed == 0);
     // A receipt-driven child must eventually publish the generation containing
     // that write. Periodic maintenance can still coalesce immediately.
-    let wait_for_rebuild_lock = wait_for_receipt;
+    let wait_for_rebuild_lock = args.background && !use_fresh_index;
     let mut report = if args.background {
         perform_background(
-            &config,
+            config,
             context.store.as_deref(),
             use_fresh_index,
             wait_for_rebuild_lock,
         )?
     } else {
-        perform(&config, args.force)?
+        perform(config, args.force)?
     };
     if args.background && report.refreshed {
         let refresh_key = context
@@ -217,14 +258,14 @@ pub(crate) fn run_refresh(args: RefreshArgs, context: CliContext) -> Result<()> 
             .state_dir
             .join("background-refresh")
             .join(format!("{refresh_key}.last-success"));
-        if let Err(err) = write::write_atomic(&success, b"", &hook_options(&config)) {
+        if let Err(err) = write::write_atomic(&success, b"", &hook_options(config)) {
             eprintln!("warning: background refresh success stamp skipped: {err}");
         }
     }
     let receipts_covered = if let Some(cursor) = receipt_cursor.as_ref() {
         cursor.unrefreshed > 0
             && cursor.covered_by(context.store.as_deref())
-            && receipt_rows_available(&config, context.store.as_deref(), cursor)?
+            && receipt_rows_available(config, context.store.as_deref(), cursor)?
     } else {
         false
     };
@@ -241,11 +282,11 @@ pub(crate) fn run_refresh(args: RefreshArgs, context: CliContext) -> Result<()> 
             &config.state_dir,
             &cursor.session_id,
             cursor.receipt_count,
-            &hook_options(&config),
+            &hook_options(config),
         )?;
     }
 
-    emit_refresh_report(&report, &args)
+    Ok(report)
 }
 
 fn emit_refresh_report(report: &RefreshReport, args: &RefreshArgs) -> Result<()> {
@@ -390,12 +431,7 @@ pub(crate) fn run_flush(args: FlushArgs, context: CliContext) -> Result<()> {
             options: hook_options(&config),
         })?;
     }
-    let report = outbox::flush(outbox::FlushInput {
-        data_dir: &config.data_dir,
-        stores: &config.stores,
-        host_id: &resolve_host_id(&config),
-        options: hook_options(&config),
-    })?;
+    let report = flush_outbox(&config, None, FOREGROUND_FLUSH_WAIT, None)?;
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -421,16 +457,66 @@ pub(crate) fn run_flush(args: FlushArgs, context: CliContext) -> Result<()> {
     Ok(())
 }
 
+fn flush_outbox(
+    config: &Config,
+    only_store: Option<&str>,
+    lock_wait: Duration,
+    budget: Option<Duration>,
+) -> Result<outbox::FlushReport> {
+    Ok(outbox::flush(outbox::FlushInput {
+        data_dir: &config.data_dir,
+        state_dir: &config.state_dir,
+        stores: &config.stores,
+        only_store,
+        lock_wait,
+        deadline: budget.map(|budget| Instant::now() + budget),
+        host_id: &resolve_host_id(config),
+        options: hook_options(config),
+    })?)
+}
+
+/// Publish what is queued for any store, `first` before the others, and index
+/// what that changed.
+///
+/// Nobody reads a detached child's exit status, so failures are only warnings.
+/// An item that cannot be published stays queued for the next refresh, and
+/// `hm doctor` reports it.
+fn publish_queued(config: &Config, first: Option<&str>) -> outbox::FlushReport {
+    let mut stores = config.stores.keys().collect::<Vec<_>>();
+    stores.sort_by_key(|store| Some(store.as_str()) != first);
+    let mut report = outbox::FlushReport::default();
+    for store in stores {
+        let budget = Some(BACKGROUND_FLUSH_BUDGET);
+        let flush = match flush_outbox(config, Some(store), Duration::ZERO, budget) {
+            Ok(flush) => flush,
+            Err(err) => {
+                eprintln!("warning: queued writes of store {store} skipped: {err}");
+                continue;
+            }
+        };
+        // Wait for a rebuild that runs already: it gives up when files appear
+        // under it, so it does not bring these items into the index.
+        if flush.flushed > 0
+            && let Err(err) = refresh_indexes(
+                config,
+                Some(store),
+                false,
+                true,
+                Duration::from_secs(BACKGROUND_REFRESH_WATCHDOG_SECS - 1),
+            )
+        {
+            eprintln!("warning: index refresh of store {store} skipped: {err}");
+        }
+        report.add(flush);
+    }
+    report
+}
+
 pub(crate) fn perform(config: &Config, forced: bool) -> Result<RefreshReport> {
     // Refresh is the one maintenance command hooks need to call after writes.
     // Flushing first makes any locally queued memory visible to the index in
     // the same cycle without teaching hook scripts outbox policy.
-    let flush = outbox::flush(outbox::FlushInput {
-        data_dir: &config.data_dir,
-        stores: &config.stores,
-        host_id: &resolve_host_id(config),
-        options: hook_options(config),
-    })?;
+    let flush = flush_outbox(config, None, FOREGROUND_FLUSH_WAIT, None)?;
     if flush.failed > 0 {
         anyhow::bail!("flush failed for {} item(s)", flush.failed);
     }
