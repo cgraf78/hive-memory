@@ -341,7 +341,8 @@ impl ContextOutput {
     }
 }
 
-/// Pointer block for a memory too large for the hook's size limit.
+/// Pointer block for a memory too large for the context budget or the hook's
+/// size limit.
 ///
 /// It names `hm get` rather than a store path: notes come from the local
 /// index, and the canonical store can be a slow or offline cloud mount. The
@@ -491,6 +492,82 @@ pub fn assemble_selected_local_index_context(
     assemble_context_with_mode(input, false, false, false, false, Some(project_aliases))
 }
 
+/// Pointers shown for oversized memories. They stand in the prefix, which hooks
+/// send whole or not at all, so many of them must not use up a host's limit.
+const MAX_POINTERS: usize = 3;
+
+/// Memory blocks packed into one token budget, in rank order.
+///
+/// Packing is first-fit-then-stop: once a block misses the space left, nothing
+/// ranked below it is taken, so a small memory never jumps ahead of a more
+/// important one. A block that could not fit even alone would stop packing for
+/// good and hide every other memory. It becomes a pointer that names the
+/// command to read it, and packing goes on.
+struct Packer {
+    header: String,
+    /// Pointers precede the memories, because readers of a `ContextOutput`
+    /// expect its Markdown to end with exactly the blocks of its sections.
+    pointers: Vec<String>,
+    blocks: String,
+    sections: Vec<ContextSection>,
+    /// Header and pointers: what no memory can have.
+    prefix_tokens: usize,
+    used_tokens: usize,
+    max_tokens: usize,
+}
+
+/// What became of one block offered to a [`Packer`].
+enum Packed {
+    Included,
+    /// Too large for the whole budget; a pointer may stand in for it.
+    TooLarge,
+    /// The budget is used up: stop packing.
+    Full,
+}
+
+impl Packer {
+    fn new(header: String, max_tokens: usize) -> Self {
+        let prefix_tokens = estimate_tokens(&header);
+        Self {
+            header,
+            pointers: Vec::new(),
+            blocks: String::new(),
+            sections: Vec::new(),
+            prefix_tokens,
+            used_tokens: prefix_tokens,
+            max_tokens,
+        }
+    }
+
+    fn add(&mut self, section: ContextSection) -> Packed {
+        if self.prefix_tokens + section.estimated_tokens > self.max_tokens {
+            if self.pointers.len() == MAX_POINTERS {
+                return Packed::TooLarge;
+            }
+            let pointer = render_omitted_block(&section);
+            let tokens = estimate_tokens(&pointer);
+            if self.used_tokens + tokens > self.max_tokens {
+                return Packed::Full;
+            }
+            self.pointers.push(pointer);
+            self.prefix_tokens += tokens;
+            self.used_tokens += tokens;
+            return Packed::TooLarge;
+        }
+        if self.used_tokens + section.estimated_tokens > self.max_tokens {
+            return Packed::Full;
+        }
+        self.blocks.push_str(&section.block);
+        self.used_tokens += section.estimated_tokens;
+        self.sections.push(section);
+        Packed::Included
+    }
+
+    fn markdown(&self) -> String {
+        [&*self.header, &*self.pointers.concat(), &*self.blocks].concat()
+    }
+}
+
 fn assemble_context_with_mode(
     input: ContextInput<'_>,
     collect_curated: bool,
@@ -499,12 +576,9 @@ fn assemble_context_with_mode(
     read_canonical_body_fallback: bool,
     local_project_aliases: Option<&BTreeMap<String, String>>,
 ) -> Result<ContextOutput, ContextError> {
-    let header = render_header(&input);
-    let mut markdown = header;
-    let mut sections = Vec::new();
+    let mut packer = Packer::new(render_header(&input), input.max_tokens);
     let mut decisions = Vec::new();
     let mut warnings = Vec::new();
-    let mut estimated_tokens = estimate_tokens(&markdown);
     let project_ids = if resolve_project_aliases {
         project_filter_ids(input.store_root, input.project_id)?
     } else if let (Some(project_id), Some(aliases)) = (input.project_id, local_project_aliases) {
@@ -524,18 +598,8 @@ fn assemble_context_with_mode(
             let body = escape_memory_body(&curated.body);
             let block = render_curated_memory_block(input.store_name, &curated);
             let block_tokens = estimate_tokens(&block);
-            if estimated_tokens + block_tokens > input.max_tokens {
-                // First-fit-then-stop, matching the indexed-entry budget loop:
-                // once a curated block overflows the budget, stop packing so a
-                // later, lower-priority curated file (curated files are visited
-                // in stable priority order) cannot jump ahead of the skipped
-                // higher-priority one. The fits-in-budget case is unaffected.
-                break;
-            }
-
-            markdown.push_str(&block);
-            estimated_tokens += block_tokens;
-            sections.push(ContextSection {
+            // Curated files come in stable priority order.
+            let packed = packer.add(ContextSection {
                 id: curated.id,
                 store: input.store_name.to_owned(),
                 scope: curated.scope,
@@ -544,9 +608,12 @@ fn assemble_context_with_mode(
                 audience: Vec::new(),
                 source_path: curated.relative_path,
                 body,
-                block: block.clone(),
+                block,
                 estimated_tokens: block_tokens,
             });
+            if matches!(packed, Packed::Full) {
+                break;
+            }
         }
     }
 
@@ -676,19 +743,7 @@ fn assemble_context_with_mode(
         let body = escape_memory_body(&record_body);
         let block = render_memory_block(input.store_name, entry, trust, &record_body);
         let block_tokens = estimate_tokens(&block);
-        if estimated_tokens + block_tokens > input.max_tokens {
-            // Budget policy is first-fit-then-stop and MUST be identical whether
-            // or not `explain` is set: the debug flag records diagnostics, it
-            // never changes which memories are injected. Record the skip, then
-            // stop packing so a later smaller candidate cannot jump ahead of the
-            // overflowing higher-priority one it follows in sorted order.
-            push_decision(&mut decisions, &input, entry, "skipped", "budget");
-            break;
-        }
-
-        markdown.push_str(&block);
-        estimated_tokens += block_tokens;
-        sections.push(ContextSection {
+        let packed = packer.add(ContextSection {
             id: entry.id.clone(),
             store: input.store_name.to_owned(),
             scope: entry.scope.clone(),
@@ -697,17 +752,30 @@ fn assemble_context_with_mode(
             audience: entry.audience.clone(),
             source_path: entry.note_path.clone(),
             body,
-            block: block.clone(),
+            block,
             estimated_tokens: block_tokens,
         });
-        push_decision(&mut decisions, &input, entry, "included", "included");
+        // The policy must not depend on `explain`: the flag records what was
+        // decided and never changes which memories are injected.
+        match packed {
+            Packed::Included => {
+                push_decision(&mut decisions, &input, entry, "included", "included");
+            }
+            Packed::TooLarge => {
+                push_decision(&mut decisions, &input, entry, "skipped", "too-large");
+            }
+            Packed::Full => {
+                push_decision(&mut decisions, &input, entry, "skipped", "budget");
+                break;
+            }
+        }
     }
 
     Ok(ContextOutput {
-        markdown,
-        sections,
+        markdown: packer.markdown(),
+        estimated_tokens: packer.used_tokens,
+        sections: packer.sections,
         decisions,
-        estimated_tokens,
         warnings,
     })
 }
@@ -1463,6 +1531,31 @@ mod tests {
     }
 
     #[test]
+    fn curated_file_that_misses_the_space_left_stops_packing() {
+        let dir = temp_dir("curated-space-left");
+        let (root, cache) = (dir.join("store"), dir.join("cache"));
+        let global = root.join("memories/global");
+        fs::create_dir_all(&global).expect("global dir");
+        let large = "padding ".repeat(150);
+        for (name, text) in [
+            ("a.md", large.as_str()),
+            ("b.md", &large.replace('p', "q")),
+            ("c.md", "Otters hold hands."),
+        ] {
+            fs::write(global.join(name), text).expect("curated file");
+        }
+        let entries = entries(&root, &cache);
+        let sources = ["curated".to_owned()];
+        let mut request = input(&root, &entries, &[], &sources);
+        request.max_tokens = 500;
+
+        let output = assemble_context(request).expect("context");
+
+        let paths = output.sections.iter().map(|section| &*section.source_path);
+        assert_eq!(paths.collect::<Vec<_>>(), ["memories/global/a.md"]);
+    }
+
+    #[test]
     fn local_index_context_keeps_curated_out_of_remembered_only_sources() {
         let dir = temp_dir("local-curated-source-policy");
         let root = dir.join("store");
@@ -1776,8 +1869,134 @@ mod tests {
         let mut request = input(&root, &entries, &[], &sources);
         request.max_tokens = estimate_tokens("Hive Memory Context\n") + 1;
 
-        let tiny_budget_sections = assemble_context(request).expect("context").sections;
-        assert!(tiny_budget_sections.is_empty());
+        let output = assemble_context(request).expect("context");
+        assert!(output.sections.is_empty());
+        // Not even a pointer may exceed the budget.
+        assert!(!output.markdown.contains("omitted="));
+    }
+
+    /// Remember one global fact per body; later bodies rank higher.
+    fn ranked_entries(root: &Path, cache: &Path, bodies: &[&str]) -> Vec<IndexEntry> {
+        for (index, body) in bodies.iter().enumerate() {
+            write_record(TestRecord {
+                root,
+                entry_kind: note::EntryKind::Remember,
+                scope: "global",
+                body,
+                created_at: timestamp(1_778_946_153 + i64::try_from(index).expect("small index")),
+                project_id: None,
+                audience: Vec::new(),
+            });
+        }
+        entries(root, cache)
+    }
+
+    /// One memory above the whole budget used to hide every other one.
+    #[test]
+    fn oversized_memory_becomes_a_pointer_and_hides_nothing() {
+        let dir = temp_dir("oversized");
+        let (root, cache) = (dir.join("store"), dir.join("cache"));
+        let huge = "padding ".repeat(400);
+        let entries = ranked_entries(
+            &root,
+            &cache,
+            &["Otters hold hands.", "Badgers dig.", &huge],
+        );
+        let sources = vec!["remembered".to_owned()];
+        let mut request = input(&root, &entries, &[], &sources);
+        request.max_tokens = 500;
+        request.explain = true;
+
+        let output = assemble_context(request).expect("context");
+
+        let bodies = output.sections.iter().map(|section| section.body.as_str());
+        assert_eq!(
+            bodies.collect::<Vec<_>>(),
+            ["Badgers dig.", "Otters hold hands."]
+        );
+        assert_eq!(output.markdown.matches("omitted=\"too-large\"").count(), 1);
+        assert!(!output.markdown.contains("padding"));
+        assert!(output.estimated_tokens <= 500);
+        assert!(
+            output
+                .decisions
+                .iter()
+                .any(|decision| decision.reason == "too-large")
+        );
+        // Hooks filter and re-pack this output; that needs separable blocks.
+        let subset = output.select_sections(|_| true, None).expect("splittable");
+        assert_eq!(subset.output.markdown, output.markdown);
+    }
+
+    /// A pointer takes space, too: a memory that would fit only without it must
+    /// not hide the rest in turn.
+    #[test]
+    fn memory_that_fits_only_without_a_pointer_hides_nothing() {
+        let dir = temp_dir("beside-pointer");
+        let (root, cache) = (dir.join("store"), dir.join("cache"));
+        let huge = "padding ".repeat(400);
+        let mut covered = 0;
+        for repeats in (100..240).step_by(4) {
+            let _ = fs::remove_dir_all(&dir);
+            let nearly = "qadding ".repeat(repeats);
+            let entries = ranked_entries(&root, &cache, &["Otters hold hands.", &nearly, &huge]);
+            let sources = vec!["remembered".to_owned()];
+            let mut request = input(&root, &entries, &[], &sources);
+            request.max_tokens = 500;
+
+            let output = assemble_context(request).expect("context");
+
+            assert!(output.estimated_tokens <= 500, "{repeats}");
+            assert!(!output.sections.is_empty(), "{repeats}");
+            covered += usize::from(output.markdown.matches("omitted=").count() == 2);
+        }
+        assert!(covered > 0);
+    }
+
+    /// Only a block that never fits is passed over: one that merely misses the
+    /// space left still stops packing, or it would lose its rank.
+    #[test]
+    fn memory_that_misses_the_space_left_still_stops_packing() {
+        let dir = temp_dir("space-left");
+        let (root, cache) = (dir.join("store"), dir.join("cache"));
+        let large = "padding ".repeat(150);
+        let entries = ranked_entries(
+            &root,
+            &cache,
+            &["Otters hold hands.", &large, &large.replace('p', "q")],
+        );
+        let sources = vec!["remembered".to_owned()];
+        let mut request = input(&root, &entries, &[], &sources);
+        request.max_tokens = 500;
+
+        let output = assemble_context(request).expect("context");
+
+        assert_eq!(output.sections.len(), 1);
+        assert!(output.markdown.contains("qadding"));
+        assert!(!output.markdown.contains("Otters") && !output.markdown.contains("omitted="));
+    }
+
+    #[test]
+    fn pointers_are_limited_but_hide_nothing() {
+        let dir = temp_dir("pointers");
+        let (root, cache) = (dir.join("store"), dir.join("cache"));
+        let huge = (0..6)
+            .map(|n| format!("{n} {}", "padding ".repeat(400)))
+            .collect::<Vec<_>>();
+        let mut bodies = vec!["Otters hold hands."];
+        bodies.extend(huge.iter().map(String::as_str));
+        let entries = ranked_entries(&root, &cache, &bodies);
+        let sources = vec!["remembered".to_owned()];
+        let mut request = input(&root, &entries, &[], &sources);
+        request.max_tokens = 500;
+
+        let output = assemble_context(request).expect("context");
+
+        assert_eq!(
+            output.markdown.matches("omitted=\"too-large\"").count(),
+            MAX_POINTERS
+        );
+        assert_eq!(output.sections.len(), 1);
     }
 
     #[test]
