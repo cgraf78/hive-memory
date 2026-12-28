@@ -133,14 +133,19 @@ struct LabeledCase {
 /// verdict for re-review:
 ///
 /// ```sh
-/// cargo test --locked --test classify_eval -- --ignored --nocapture
+/// cargo test --config 'target."cfg(unix)".runner="env"' \
+///   --locked --test classify_eval -- --ignored --nocapture
 /// ```
+///
+/// The `--config` option lets the model use your own login. Without it, every test
+/// starts without your home and credentials.
 #[test]
 #[ignore = "invokes a real LLM backend from PATH; run manually before bumping VERDICT_VERSION"]
 fn real_backend_meets_accuracy_floor_on_labeled_set() {
     use hive_memory::llm;
     use hive_memory::note::MemoryKind;
 
+    common::require_model_login();
     let Some(backend) = llm::detect(None, &[], None, None) else {
         // Skipping (not failing) keeps the eval runnable on any machine; the
         // point of the test is model quality, not backend availability.
