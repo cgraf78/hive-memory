@@ -62,6 +62,14 @@ cargo test --locked --test cloud_sync_sim -- --ignored --nocapture
 
 ## Test isolation
 
+- `.cargo/config.toml` starts every test binary through
+  `tests/lib/clean-env.sh`, and each `tests/shell/*-test` loads it as its first
+  command. A test gets listed variables only, a `HOME` below which nothing can
+  exist, no live tmux or Herdr server and, on Linux, no way to become root.
+  `cargo run` is not affected. The file comes from `test-start/` of
+  cgraf78/actions by `consumer-ci/sync.sh`; never edit the copy. A variable that
+  the tests need belongs into `tests/lib/clean-env.conf`. The evaluations with a
+  real model need your login: their file headers say how to start them without it.
 - Spawn `hm` only through `common::hermetic_hm()` (`tests/common/mod.rs`):
   it scrubs inherited `HIVE_MEMORY_*` and `GIT_*` and sandboxes every
   XDG base dir. `clippy.toml` bans the raw `assert_cmd` `cargo_bin*`

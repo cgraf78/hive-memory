@@ -13,8 +13,12 @@
 //!
 //! ```console
 //! HIVE_MEMORY_RECONCILE_BACKEND="claude -p" \
-//!   cargo test --locked --test reconcile_eval -- --ignored --nocapture
+//!   cargo test --config 'target."cfg(unix)".runner="env"' \
+//!   --locked --test reconcile_eval -- --ignored --nocapture
 //! ```
+//!
+//! The `--config` option lets the model use your own login. Without it, every test
+//! starts without your home and credentials.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -31,6 +35,8 @@ use hive_memory::store::StoreManifest;
 use hive_memory::write::{AtomicWriteOptions, FsyncPolicy};
 use serde::Deserialize;
 use time::OffsetDateTime;
+
+mod common;
 
 const BACKEND_ENV: &str = "HIVE_MEMORY_RECONCILE_BACKEND";
 
@@ -413,6 +419,7 @@ fn cleanup(store: &StoreFixture) {
 }
 
 fn resolve_backend() -> Option<Backend> {
+    common::require_model_login();
     if let Ok(command) = std::env::var(BACKEND_ENV) {
         let argv: Vec<String> = command.split_whitespace().map(str::to_owned).collect();
         if !argv.is_empty() {

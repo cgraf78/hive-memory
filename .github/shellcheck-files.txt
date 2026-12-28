@@ -13,6 +13,7 @@ program	scripts/smoke-release.sh
 program	scripts/termux-ci.sh
 program	tests/fixtures/fake-llm
 program	tests/fixtures/fake-llm-poison
+program	tests/lib/clean-env.sh
 program	tests/shell/automation-test
 program	tests/shell/helpers.sh
 program	tests/shell/install-test

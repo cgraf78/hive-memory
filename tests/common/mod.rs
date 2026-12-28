@@ -54,6 +54,20 @@ thread_local! {
         .expect("create XDG sandbox");
 }
 
+/// Stop an evaluation with a real model that cannot reach its login.
+///
+/// Cargo starts every test without the caller's home and credentials
+/// (`.cargo/config.toml`). A model program needs them, and without this it would
+/// only look as if the model had failed every case.
+#[allow(dead_code)]
+pub fn require_model_login() {
+    assert!(
+        std::env::var_os("TEST_ENV_CLEAN_PID").is_none(),
+        "a real model needs your own login. Start this evaluation with \
+         `cargo test --config 'target.\"cfg(unix)\".runner=\"env\"' ...`"
+    );
+}
+
 /// Names of the caller's environment variables that start with `prefix`.
 fn inherited_vars(prefix: &str) -> Vec<OsString> {
     std::env::vars_os()

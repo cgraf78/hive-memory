@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Repository-owned checks for dependency automation documentation.
 
+# shellcheck source=../lib/clean-env.sh
+. "$(dirname "$0")/../lib/clean-env.sh" || exit 1
+
 set -uo pipefail
 
 HIVE_MEMORY_DIR="$(CDPATH='' cd "$(dirname "$0")/../.." && pwd)"

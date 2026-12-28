@@ -14,8 +14,12 @@
 //! ```console
 //! HIVE_MEMORY_LONGMEMEVAL_S_JSON=target/public-evals/longmemeval_s_cleaned.json \
 //!   HIVE_MEMORY_QA_BACKEND="claude -p" \
-//!   cargo test --locked --test qa_accuracy -- --ignored --nocapture
+//!   cargo test --config 'target."cfg(unix)".runner="env"' \
+//!   --locked --test qa_accuracy -- --ignored --nocapture
 //! ```
+//!
+//! The `--config` option lets the model use your own login. Without it, every test
+//! starts without your home and credentials.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -32,6 +36,8 @@ use hive_memory::store::StoreManifest;
 use hive_memory::write::{AtomicWriteOptions, FsyncPolicy};
 use serde::Deserialize;
 use time::OffsetDateTime;
+
+mod common;
 
 const DATASET_ENV: &str = "HIVE_MEMORY_LONGMEMEVAL_S_JSON";
 const BACKEND_ENV: &str = "HIVE_MEMORY_QA_BACKEND";
@@ -356,6 +362,7 @@ fn build_context(case: &LongMemEvalCase, retrieved: &[String]) -> String {
 }
 
 fn resolve_backend() -> Option<Backend> {
+    common::require_model_login();
     if let Ok(command) = std::env::var(BACKEND_ENV) {
         let argv: Vec<String> = command.split_whitespace().map(str::to_owned).collect();
         if !argv.is_empty() {

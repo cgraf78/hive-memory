@@ -11,6 +11,9 @@
 # payload Hive Memory actually ships, that the smoke hook works, and that the
 # workflows wire the shared release contract the way this project needs.
 
+# shellcheck source=../lib/clean-env.sh
+. "$(dirname "$0")/../lib/clean-env.sh" || exit 1
+
 set -uo pipefail
 
 HIVE_MEMORY_DIR="$(CDPATH='' cd "$(dirname "$0")/../.." && pwd)"
@@ -58,7 +61,9 @@ _check_tracked_manpages() {
   local inventory tracked
   inventory=$(
     unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
-    git -C "$HIVE_MEMORY_DIR" ls-files -- 'man/man1/*.1'
+    # In a container the checkout belongs to another user, and this test has none
+    # of the settings that would trust it.
+    git -c safe.directory='*' -C "$HIVE_MEMORY_DIR" ls-files -- 'man/man1/*.1'
   ) || return
   [[ -n "$inventory" ]] || return 0
   while IFS= read -r tracked; do
