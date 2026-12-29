@@ -2075,6 +2075,11 @@ The prompt-intent detector is intentionally conservative and advisory. It should
 prefer false positives that become reminders over false negatives that silently
 miss explicit "remember this" requests, but it must not write memory itself.
 
+A prompt that is exactly one `<task-notification>` element is the host's report
+about a background task, not a request, so it never counts as intent. Text it
+quotes is not checked either, whoever wrote it. Any text beside the element, and
+a message from another session that is a prompt of its own, is still checked.
+
 The pending marker should be session-local state, not canonical memory. It exists
 only to catch "the agent forgot to write" within the same session.
 
