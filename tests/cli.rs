@@ -8747,6 +8747,26 @@ fn hook_prompt_submit_does_not_carry_intent_after_a_write() {
 }
 
 #[test]
+fn hook_prompt_submit_task_notification_carries_intent_but_adds_none() {
+    let (config, _, _) = pending_hook_config("hook-carried-notification");
+    let notification = "<task-notification>\n<event>from now on the build runs twice</event>\n\
+         </task-notification>";
+
+    let first = pending_prompt(&config, "carry-note", notification);
+    assert!(!first.contains("\"kind\": \"remind\""), "{first}");
+    assert!(first.contains("\"memory_pending\": false"), "{first}");
+
+    pending_prompt(
+        &config,
+        "carry-note",
+        "Please remember this repo prefers cargo-dist releases.",
+    );
+    let next = pending_prompt(&config, "carry-note", notification);
+    assert!(next.contains(CARRIED), "{next}");
+    assert!(next.contains("\"memory_pending\": true"), "{next}");
+}
+
+#[test]
 fn hook_prompt_submit_rearms_the_carried_reminder_for_new_intent() {
     let (config, _, _) = pending_hook_config("hook-carried-rearm");
     pending_prompt(

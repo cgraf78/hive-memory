@@ -1061,7 +1061,13 @@ fn parse_write_receipts(contents: &str) -> Result<Vec<WriteReceipt>, HookStateEr
 /// hooks must be cheap, predictable, and safe to run in every agent session.
 /// The heuristic only catches explicit memory intent; agent policy still handles
 /// judgment-based writes for subtler cases.
+///
+/// A host's own notification never counts: its text quotes a log or a program,
+/// so "from now on" in it is nobody's wish.
 pub fn prompt_has_memory_intent(text: &str) -> bool {
+    if is_task_notification(text) {
+        return false;
+    }
     let normalized = text.to_ascii_lowercase();
     [
         "remember this",
@@ -1078,6 +1084,20 @@ pub fn prompt_has_memory_intent(text: &str) -> bool {
     ]
     .iter()
     .any(|needle| normalized.contains(needle))
+}
+
+/// Whether the prompt is one background-task notification and nothing else.
+///
+/// Claude Code submits these as prompts, and its hook payload does not name the
+/// sender. Any text beside the element could be a person's, so that prompt
+/// counts as theirs. So does one with a second element, which could enclose it.
+fn is_task_notification(text: &str) -> bool {
+    text.trim()
+        .strip_prefix("<task-notification>")
+        .and_then(|rest| rest.strip_suffix("</task-notification>"))
+        .is_some_and(|body| {
+            !body.contains("<task-notification>") && !body.contains("</task-notification>")
+        })
 }
 
 fn rfc3339(value: OffsetDateTime) -> String {
@@ -1962,5 +1982,30 @@ mod tests {
         assert!(!prompt_has_memory_intent(
             "Can you inspect the failing test output?"
         ));
+    }
+
+    #[test]
+    fn task_notification_is_no_memory_intent() {
+        let notification = "<task-notification>\n<task-id>b1</task-id>\n\
+             <event>12:00 from now on the build runs twice</event>\n</task-notification>";
+        assert!(!prompt_has_memory_intent(notification));
+        assert!(!prompt_has_memory_intent(&format!("\n{notification}\n")));
+    }
+
+    #[test]
+    fn words_beside_a_task_notification_keep_their_memory_intent() {
+        let notification = "<task-notification>\n<task-id>b1</task-id>\n</task-notification>";
+        let wish = "From now on, run both suites.";
+        for prompt in [
+            format!("{notification}\n{wish}"),
+            format!("{wish}\n{notification}"),
+            format!("{notification}\n{wish}\n{notification}"),
+            format!("<task-notification> {wish} {notification}"),
+            format!("<task-notification> {wish}"),
+            format!("{wish} </task-notification>"),
+            format!("<other-message>{wish}</other-message>"),
+        ] {
+            assert!(prompt_has_memory_intent(&prompt), "{prompt}");
+        }
     }
 }
