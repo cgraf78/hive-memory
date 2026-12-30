@@ -574,6 +574,7 @@ dependencies = [
  "clap",
  "fs4 1.1.1",
  "libc",
+ "memchr",
  "predicates",
  "serde",
  "serde_json",

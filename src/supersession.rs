@@ -22,6 +22,7 @@
 //! inactive there and current truth is always what gets injected.
 
 use crate::{index::IndexEntry, note};
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap};
 use time::OffsetDateTime;
 
@@ -52,19 +53,25 @@ pub fn suppressed_ids(entries: &[&IndexEntry], query: Option<&str>) -> BTreeSet<
     // caller). This is a best-effort lower-confidence layer; the authoritative
     // explicit links above are unaffected by the bound. Pairs already joined by
     // an explicit link are skipped here since Phase 1 owns them.
-    let window = &entries[..entries.len().min(HEURISTIC_SCAN_WINDOW)];
-    for older in window {
-        if suppressed.contains(&older.id) {
+    //
+    // Each body is read once per record, and only when a pair needs it. The
+    // prompt hook runs this on every turn, and reading both bodies again for
+    // each pair took most of its time once a store held long memories.
+    let terms = historical_terms(query);
+    let window = entries[..entries.len().min(HEURISTIC_SCAN_WINDOW)]
+        .iter()
+        .filter(|entry| entry.entry_kind == note::EntryKind::Remember)
+        .map(|entry| HeuristicFacts::new(entry, &terms))
+        .collect::<Vec<_>>();
+    for older in &window {
+        if suppressed.contains(&older.entry.id) {
             continue;
         }
-        for newer in window {
-            if newer.supersedes.iter().any(|id| id == &older.id) {
-                continue;
-            }
-            if should_suppress_older(older, newer, query) {
-                suppressed.insert(older.id.clone());
-                break;
-            }
+        if window
+            .iter()
+            .any(|newer| !newer.entry.supersedes.contains(&older.entry.id) && newer.replaces(older))
+        {
+            suppressed.insert(older.entry.id.clone());
         }
     }
 
@@ -374,32 +381,97 @@ fn cycle_winner_id<'a>(left: &'a IndexEntry, right: &'a IndexEntry) -> &'a Strin
 /// the explicit layer could not. It stays deliberately conservative so a guess
 /// from prose markers cannot hide a fact across scope or entry-kind boundaries.
 fn suppress_for_heuristic(older: &IndexEntry, newer: &IndexEntry, query: Option<&str>) -> bool {
-    if older.entry_kind != note::EntryKind::Remember
-        || newer.entry_kind != note::EntryKind::Remember
-        || !same_scope(older, newer)
-        || !is_newer(newer, older)
-    {
-        return false;
+    let terms = historical_terms(query);
+    older.entry_kind == note::EntryKind::Remember
+        && newer.entry_kind == note::EntryKind::Remember
+        && HeuristicFacts::new(newer, &terms).replaces(&HeuristicFacts::new(older, &terms))
+}
+
+/// What the natural-language heuristic needs to know about one record. The
+/// parts that read the body are worked out at most once, when first needed.
+struct HeuristicFacts<'a> {
+    entry: &'a IndexEntry,
+    rank: i128,
+    terms: &'a [String],
+    markers: OnceCell<Markers>,
+    words: OnceCell<Words>,
+}
+
+struct Markers {
+    /// The body speaks of a former state, so a newer record may replace it.
+    stale: bool,
+    /// The body speaks of a present state, so it may replace an older record.
+    replacement: bool,
+}
+
+struct Words {
+    /// For each historical term of the query, whether the body contains it.
+    named: Vec<bool>,
+    topics: BTreeSet<String>,
+}
+
+impl<'a> HeuristicFacts<'a> {
+    fn new(entry: &'a IndexEntry, terms: &'a [String]) -> Self {
+        Self {
+            entry,
+            rank: timestamp_rank(&entry.created_at),
+            terms,
+            markers: OnceCell::new(),
+            words: OnceCell::new(),
+        }
     }
 
-    let old_body = older.body.to_ascii_lowercase();
-    let new_body = newer.body.to_ascii_lowercase();
-    if !has_stale_marker(&old_body) || !has_replacement_marker(&new_body) {
-        return false;
-    }
-    if explicitly_searches_old_fact(&old_body, &new_body, query) {
-        return false;
+    fn markers(&self) -> &Markers {
+        self.markers.get_or_init(|| {
+            let body = self.entry.body.to_ascii_lowercase();
+            Markers {
+                stale: has_stale_marker(&body),
+                replacement: has_replacement_marker(&body),
+            }
+        })
     }
 
-    topic_overlap(&old_body, &new_body) >= 2
+    fn words(&self) -> &Words {
+        self.words.get_or_init(|| {
+            let body = self.entry.body.to_ascii_lowercase();
+            Words {
+                named: self.terms.iter().map(|term| body.contains(term)).collect(),
+                topics: topic_tokens(&body),
+            }
+        })
+    }
+
+    /// Whether this record is strong enough evidence to hide `older`. The
+    /// checks that read no body come first: most pairs end there.
+    fn replaces(&self, older: &Self) -> bool {
+        self.rank > older.rank
+            && self.entry.id != older.entry.id
+            && same_scope(older.entry, self.entry)
+            && older.markers().stale
+            && self.markers().replacement
+            && !self.lacks_named_fact_of(older)
+            && self
+                .words()
+                .topics
+                .intersection(&older.words().topics)
+                .nth(1)
+                .is_some()
+    }
+
+    /// Whether the query names a word that only `older` contains, which keeps
+    /// the older record visible.
+    fn lacks_named_fact_of(&self, older: &Self) -> bool {
+        older
+            .words()
+            .named
+            .iter()
+            .zip(&self.words().named)
+            .any(|(in_older, in_newer)| *in_older && !*in_newer)
+    }
 }
 
 fn same_scope(left: &IndexEntry, right: &IndexEntry) -> bool {
     left.scope == right.scope && left.project_id == right.project_id
-}
-
-fn is_newer(candidate: &IndexEntry, older: &IndexEntry) -> bool {
-    timestamp_rank(&candidate.created_at) > timestamp_rank(&older.created_at)
 }
 
 fn timestamp_rank(value: &str) -> i128 {
@@ -448,18 +520,19 @@ fn body_tokens(body: &str) -> impl Iterator<Item = &str> {
 }
 
 fn explicitly_searches_old_fact(old_body: &str, new_body: &str, query: Option<&str>) -> bool {
-    let Some(query) = query else {
-        return false;
-    };
-    query_tokens(query).into_iter().any(|term| {
-        old_body.contains(&term) && !new_body.contains(&term) && !is_query_stopword(&term)
-    })
+    historical_terms(query)
+        .iter()
+        .any(|term| old_body.contains(term) && !new_body.contains(term))
 }
 
-fn topic_overlap(left: &str, right: &str) -> usize {
-    let left = topic_tokens(left);
-    let right = topic_tokens(right);
-    left.intersection(&right).count()
+/// Query words that can ask for an old fact by name.
+fn historical_terms(query: Option<&str>) -> Vec<String> {
+    query
+        .map(query_tokens)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|term| !is_query_stopword(term))
+        .collect()
 }
 
 fn topic_tokens(input: &str) -> BTreeSet<String> {
@@ -937,5 +1010,318 @@ mod tests {
             !suppressed_ids(&out_refs, None).contains("older"),
             "older at index HEURISTIC_SCAN_WINDOW must not be suppressed"
         );
+    }
+
+    /// The heuristic as it was before each record was read only once: a plain
+    /// comparison of every pair, kept to prove that the answers are the same.
+    mod pairwise {
+        use super::super::*;
+
+        pub(super) fn suppressed_ids(
+            entries: &[&IndexEntry],
+            query: Option<&str>,
+        ) -> BTreeSet<String> {
+            let mut suppressed = explicit_suppressed_ids(entries, query);
+            let window = &entries[..entries.len().min(HEURISTIC_SCAN_WINDOW)];
+            for older in window {
+                if suppressed.contains(&older.id) {
+                    continue;
+                }
+                for newer in window {
+                    if newer.supersedes.iter().any(|id| id == &older.id) {
+                        continue;
+                    }
+                    if older.id != newer.id && replaces(older, newer, query) {
+                        suppressed.insert(older.id.clone());
+                        break;
+                    }
+                }
+            }
+            suppressed
+        }
+
+        fn replaces(older: &IndexEntry, newer: &IndexEntry, query: Option<&str>) -> bool {
+            if older.entry_kind != note::EntryKind::Remember
+                || newer.entry_kind != note::EntryKind::Remember
+                || !same_scope(older, newer)
+                || timestamp_rank(&newer.created_at) <= timestamp_rank(&older.created_at)
+            {
+                return false;
+            }
+            let old_body = older.body.to_ascii_lowercase();
+            let new_body = newer.body.to_ascii_lowercase();
+            has_stale_marker(&old_body)
+                && has_replacement_marker(&new_body)
+                && !query.is_some_and(|query| {
+                    query_tokens(query).into_iter().any(|term| {
+                        old_body.contains(&term)
+                            && !new_body.contains(&term)
+                            && !is_query_stopword(&term)
+                    })
+                })
+                && topic_tokens(&old_body)
+                    .intersection(&topic_tokens(&new_body))
+                    .count()
+                    >= 2
+        }
+    }
+
+    /// A small repeatable generator (SplitMix64), so a failure names its seed.
+    struct Choices(u64);
+
+    impl Choices {
+        fn below(&mut self, limit: usize) -> usize {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut value = self.0;
+            value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((value ^ (value >> 31)) % limit as u64) as usize
+        }
+
+        fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+            from[self.below(from.len())]
+        }
+
+        fn text(&mut self, words: usize) -> String {
+            // Markers, near misses of markers, topics, stopwords and non-ASCII.
+            const WORDS: &[&str] = &[
+                "used",
+                "to",
+                "previously",
+                "Formerly",
+                "old",
+                "OLD",
+                "no",
+                "longer",
+                "now",
+                "Now,",
+                "instead",
+                "replaces",
+                "replaced",
+                "current",
+                "currently",
+                "told",
+                "know",
+                "now-ish",
+                "harbor",
+                "harbor",
+                "Harbor.",
+                "lantern",
+                "lantern",
+                "(lantern)",
+                "orchard",
+                "kite",
+                "the",
+                "before",
+                "with",
+                "größe",
+                "GRÖSSE",
+                "İstanbul",
+                "ſtale",
+                "日本語",
+                "🪁",
+                "é",
+                "now\u{2014}",
+                "\u{a0}old\u{a0}",
+                "_",
+                "-",
+                "--old",
+                "a_b-c",
+            ];
+            const GAPS: &[&str] = &[" ", " ", " ", " ", "\n", "  ", ", ", "\u{3000}", ""];
+            (0..words).fold(String::new(), |mut text, _| {
+                text.push_str(self.pick(WORDS));
+                text.push_str(self.pick(GAPS));
+                text
+            })
+        }
+
+        fn entries(&mut self) -> Vec<IndexEntry> {
+            const TIMES: &[&str] = &[
+                "2026-06-01T00:00:00Z",
+                "2026-06-01T00:00:00Z",
+                "2026-06-01T02:00:00+02:00",
+                "2026-06-01T00:00:00.000000001Z",
+                "2026-06-02T00:00:00Z",
+                "2026-06-03T00:00:00Z",
+                "1969-12-31T00:00:00Z",
+                "not-a-timestamp",
+                "",
+            ];
+            let count = self.below(24);
+            (0..count)
+                .map(|_| {
+                    // Fewer ids than records: a conflict copy repeats an id.
+                    let id = format!("id-{}", self.below(30));
+                    let words = match self.below(300) {
+                        0 => 5_000,
+                        length => [0, 1, 6, 12, 12, 25, 25, 60][length % 8],
+                    };
+                    let body = self.text(words);
+                    let mut entry = entry(&id, &body, self.pick(TIMES));
+                    if self.below(6) == 0 {
+                        entry.entry_kind = note::EntryKind::Note;
+                    }
+                    if self.below(5) == 0 {
+                        entry.scope = "global".to_owned();
+                    }
+                    entry.project_id = [Some("alpha"), Some("alpha"), Some("beta"), None]
+                        [self.below(4)]
+                    .map(str::to_owned);
+                    if self.below(8) == 0 {
+                        entry.supersedes = vec![format!("id-{}", self.below(30))];
+                    }
+                    // Neither may influence the heuristic.
+                    entry.tags = vec![self.text(2)];
+                    entry.subject = Some(self.text(2));
+                    entry
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn same_answers_as_comparing_every_pair() {
+        let (mut hidden, mut kept_for_query) = (0, 0);
+        for seed in 0..800 {
+            let mut choices = Choices(seed);
+            let owned = choices.entries();
+            let entries = owned.iter().collect::<Vec<_>>();
+            let words = choices.below(5);
+            let query = choices.text(words);
+            let explicit = explicitly_suppressed_ids(&entries);
+            let without_query = suppressed_ids(&entries, None);
+            for query in [None, Some(""), Some(query.as_str())] {
+                let found = suppressed_ids(&entries, query);
+                assert_eq!(
+                    found,
+                    pairwise::suppressed_ids(&entries, query),
+                    "seed {seed}, query {query:?}"
+                );
+                kept_for_query += without_query.difference(&found).count();
+            }
+            hidden += without_query.difference(&explicit).count();
+        }
+        // Random texts that never meet the heuristic would prove nothing.
+        assert!(hidden > 200, "only {hidden} records hidden");
+        assert!(kept_for_query > 40, "only {kept_for_query} records kept");
+    }
+
+    #[test]
+    fn one_pair_and_whole_list_agree() {
+        let mut hidden = 0;
+        for seed in 0..800 {
+            let mut choices = Choices(seed);
+            let owned = choices.entries();
+            for pair in owned.windows(2) {
+                let entries = [&pair[0], &pair[1]];
+                // Cycles are resolved over the list, not in a pair.
+                if pair.iter().any(|entry| !entry.supersedes.is_empty()) {
+                    continue;
+                }
+                let found = should_suppress_older(&pair[0], &pair[1], None)
+                    || should_suppress_older(&pair[1], &pair[0], None);
+                assert_eq!(
+                    found,
+                    !suppressed_ids(&entries, None).is_empty(),
+                    "seed {seed}"
+                );
+                hidden += usize::from(found);
+            }
+        }
+        assert!(hidden > 20, "only {hidden} pairs");
+    }
+
+    #[test]
+    fn copies_with_one_id_never_replace_each_other() {
+        // A conflict copy keeps the id. Were it to replace the other copy, the
+        // shared id would hide both.
+        let old = entry(
+            "same",
+            "Project alpha used to run cargo fmt before committing.",
+            "2026-06-01T00:00:00Z",
+        );
+        let new = entry(
+            "same",
+            "Project alpha now uses checkrun format before committing.",
+            "2026-06-02T00:00:00Z",
+        );
+
+        assert!(suppressed_ids(&[&old, &new], None).is_empty());
+    }
+
+    #[test]
+    fn equal_times_replace_nothing() {
+        let old = entry(
+            "old",
+            "Project alpha used to run cargo fmt before committing.",
+            "2026-06-01T00:00:00Z",
+        );
+        // The same moment, written in another zone.
+        let new = entry(
+            "new",
+            "Project alpha now uses checkrun format before committing.",
+            "2026-06-01T02:00:00+02:00",
+        );
+
+        assert!(suppressed_ids(&[&old, &new], None).is_empty());
+        assert!(suppressed_ids(&[&new, &old], None).is_empty());
+    }
+
+    #[test]
+    fn explicit_link_yields_only_to_a_word_of_the_old_fact() {
+        let old = entry(
+            "old",
+            "Deploys use the harbor list.",
+            "2026-06-01T00:00:00Z",
+        );
+        let mut new = entry(
+            "new",
+            "Deploys use the lantern gate.",
+            "2026-06-02T00:00:00Z",
+        );
+        new.supersedes = vec!["old".to_owned()];
+        let hidden = |query| suppressed_ids(&[&old, &new], query).contains("old");
+
+        assert!(!hidden(Some("harbor deploys")));
+        assert!(hidden(Some("lantern deploys")));
+        assert!(hidden(Some("deploys")));
+        assert!(hidden(None));
+    }
+
+    #[test]
+    fn heuristic_needs_the_same_scope_and_the_same_project() {
+        let old = entry(
+            "old",
+            "Project alpha used to run cargo fmt before committing.",
+            "2026-06-01T00:00:00Z",
+        );
+        let new = entry(
+            "new",
+            "Project alpha now uses checkrun format before committing.",
+            "2026-06-02T00:00:00Z",
+        );
+        let mut other_project = new.clone();
+        other_project.project_id = Some("project-beta".to_owned());
+        let mut other_scope = new.clone();
+        other_scope.scope = "global".to_owned();
+
+        assert!(suppressed_ids(&[&old, &new], None).contains("old"));
+        assert!(suppressed_ids(&[&old, &other_project], None).is_empty());
+        assert!(suppressed_ids(&[&old, &other_scope], None).is_empty());
+    }
+
+    #[test]
+    fn unreadable_date_is_older_than_every_date() {
+        let old = "Project alpha used to run cargo fmt before committing.";
+        let new = "Project alpha now uses checkrun format before committing.";
+        let early = "1969-12-31T00:00:00Z";
+        let hidden = |old_date, new_date| {
+            let (old, new) = (entry("old", old, old_date), entry("new", new, new_date));
+            suppressed_ids(&[&old, &new], None).contains("old")
+        };
+
+        assert!(hidden("not-a-timestamp", early));
+        assert!(!hidden(early, "not-a-timestamp"));
     }
 }
