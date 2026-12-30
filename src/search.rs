@@ -127,22 +127,21 @@ impl RecallQuery {
 /// "memory" and "memories" as independent evidence for the same body word.
 #[must_use]
 pub fn query_terms(input: &str) -> Vec<String> {
-    let mut terms: Vec<QueryTerm> = Vec::new();
+    // Each word with its alternatives; nothing is searched here.
+    let mut terms: Vec<(String, Vec<String>)> = Vec::new();
     for value in input
         .split_whitespace()
         .filter_map(normalize_query_token)
         .filter(|term| !is_query_stopword(term))
     {
-        let term = QueryTerm::new(value);
-        if !terms.iter().any(|known| {
-            known.value == term.value
-                || known.alternatives.contains(&term.value)
-                || term.alternatives.contains(&known.value)
+        let alternatives = term_alternatives(&value);
+        if !terms.iter().any(|(known, known_alternatives)| {
+            *known == value || known_alternatives.contains(&value) || alternatives.contains(known)
         }) {
-            terms.push(term);
+            terms.push((value, alternatives));
         }
     }
-    terms.into_iter().map(|term| term.value).collect()
+    terms.into_iter().map(|(value, _)| value).collect()
 }
 
 /// Whether normalized recall terms name a subject beyond required intent.
@@ -371,7 +370,7 @@ pub fn search_local_index(
 
     finish_local_hits(
         &mut hits,
-        &query.phrase,
+        &query.phrase.text,
         query.temporal_intent(),
         input.limit,
         project_aliases,
@@ -425,7 +424,7 @@ fn search_with_mode(
     finish_hits(
         &mut hits,
         input.store_root,
-        &query.phrase,
+        &query.phrase.text,
         query.temporal_intent(),
         input.limit,
     );
@@ -771,18 +770,41 @@ fn validity_allows(entry: &IndexEntry, query: &SearchQuery) -> bool {
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct SearchQuery {
-    phrase: String,
+    phrase: Pattern,
     terms: Vec<QueryTerm>,
     entities: Vec<entity::EntityId>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct QueryTerm {
-    value: String,
-    alternatives: Vec<String>,
+    value: Pattern,
+    alternatives: Vec<Pattern>,
     required: bool,
+}
+
+/// A text to look for in every memory. Preparing the search costs more than
+/// searching a short text, so it is done once for each query.
+#[derive(Debug, Clone)]
+struct Pattern {
+    text: String,
+    finder: memchr::memmem::Finder<'static>,
+}
+
+impl Pattern {
+    fn new(text: String) -> Self {
+        #[cfg(test)]
+        PREPARED_PATTERNS.with(|count| count.set(count.get() + 1));
+        let finder = memchr::memmem::Finder::new(&text).into_owned();
+        Self { text, finder }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many searches this test thread has prepared.
+    static PREPARED_PATTERNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl SearchQuery {
@@ -821,7 +843,7 @@ impl SearchQuery {
         let entities = entity::extract_with_registry(input, registry);
 
         Ok(Self {
-            phrase,
+            phrase: Pattern::new(phrase),
             terms,
             entities,
         })
@@ -836,10 +858,10 @@ impl SearchQuery {
     }
 
     fn temporal_intent(&self) -> Option<TemporalIntent> {
-        if contains_temporal_indicator(&self.phrase, NEWEST_TERMS) {
+        if contains_temporal_indicator(&self.phrase.text, NEWEST_TERMS) {
             return Some(TemporalIntent::Newest);
         }
-        if contains_temporal_indicator(&self.phrase, OLDEST_TERMS) {
+        if contains_temporal_indicator(&self.phrase.text, OLDEST_TERMS) {
             return Some(TemporalIntent::Oldest);
         }
         None
@@ -856,18 +878,24 @@ impl SearchQuery {
 
 impl QueryTerm {
     fn new(value: String) -> Self {
-        let mut alternatives = Vec::new();
-        alternatives.extend(concept_aliases(&value).into_iter().map(str::to_owned));
-        alternatives.extend(morphological_alternatives(&value));
-        alternatives.sort();
-        alternatives.dedup();
-        alternatives.retain(|alternative| alternative != &value);
+        let alternatives = term_alternatives(&value);
         Self {
             required: is_required_query_term(&value) || is_required_intent_term(&value),
-            value,
-            alternatives,
+            value: Pattern::new(value),
+            alternatives: alternatives.into_iter().map(Pattern::new).collect(),
         }
     }
+}
+
+/// Other words that count as the query word `value`, without `value` itself.
+fn term_alternatives(value: &str) -> Vec<String> {
+    let mut alternatives = Vec::new();
+    alternatives.extend(concept_aliases(value).into_iter().map(str::to_owned));
+    alternatives.extend(morphological_alternatives(value));
+    alternatives.sort();
+    alternatives.dedup();
+    alternatives.retain(|alternative| alternative != value);
+    alternatives
 }
 
 fn score_text(body: &str, query: &SearchQuery) -> usize {
@@ -1161,17 +1189,19 @@ fn morphological_alternatives(term: &str) -> Vec<String> {
     alternatives
 }
 
-fn count_pattern_matches(lower: &str, pattern: &str, require_right_boundary: bool) -> usize {
-    if pattern.is_empty() {
+fn count_pattern_matches(lower: &str, pattern: &Pattern, require_right_boundary: bool) -> usize {
+    if pattern.text.is_empty() {
         return 0;
     }
 
     // Recall scans every body for every query word, so this is the hot loop of
     // each prompt. `memmem` finds the same matches as `str::find`, left to right
-    // and without overlap, and is faster on all but the shortest texts.
-    memchr::memmem::find_iter(lower.as_bytes(), pattern.as_bytes())
+    // and without overlap, and is faster once the search is prepared.
+    pattern
+        .finder
+        .find_iter(lower.as_bytes())
         .filter(|&start| {
-            let end = start + pattern.len();
+            let end = start + pattern.text.len();
             pattern_boundary_allows(lower.as_bytes(), start, end, require_right_boundary)
         })
         .count()
@@ -1304,7 +1334,7 @@ fn curated_snippet(body: &str, query: &SearchQuery) -> String {
 
 fn matching_body_line<'a>(body: &'a str, query: &SearchQuery) -> Option<&'a str> {
     body.lines()
-        .find(|line| line.to_ascii_lowercase().contains(&query.phrase))
+        .find(|line| line.to_ascii_lowercase().contains(&query.phrase.text))
         .or_else(|| {
             body.lines().find(|line| {
                 let lower = line.to_ascii_lowercase();
@@ -1499,7 +1529,7 @@ fn search_indexed_with_resources(
     if !collect_canonical_curated {
         finish_local_hits(
             &mut indexed_hits,
-            &query.phrase,
+            &query.phrase.text,
             query.temporal_intent(),
             usize::MAX,
             local_project_aliases.expect("local search carries project aliases"),
@@ -1538,7 +1568,7 @@ fn search_indexed_with_resources(
     finish_hits(
         &mut indexed_hits,
         input.store_root,
-        &query.phrase,
+        &query.phrase.text,
         query.temporal_intent(),
         usize::MAX,
     );
@@ -2897,10 +2927,28 @@ mod tests {
             query
                 .terms
                 .iter()
-                .map(|term| term.value.as_str())
+                .map(|term| term.value.text.as_str())
                 .collect::<Vec<_>>(),
             vec!["launch", "gate"]
         );
+    }
+
+    #[test]
+    fn scoring_memories_prepares_no_search_again() {
+        let registry = entity::EntityRegistry::builtin();
+        let query = SearchQuery::parse("how do releases of the harbor get verified", &registry)
+            .expect("query");
+        let prepared = PREPARED_PATTERNS.with(std::cell::Cell::get);
+        assert!(prepared > query.terms.len(), "only {prepared} prepared");
+
+        for number in 0..50 {
+            let body = format!("Releases of harbor {number} are verified.\nSecond line.");
+            assert!(score_text(&body, &query) > 0);
+            assert_eq!(score_text("something else", &query), 0);
+            assert!(matching_body_line(&body, &query).is_some());
+        }
+
+        assert_eq!(PREPARED_PATTERNS.with(std::cell::Cell::get), prepared);
     }
 
     #[test]
@@ -4308,10 +4356,14 @@ aliases = ["deployctl", "release promotion gate"]
         ];
         let mut matches = 0;
         for text in texts {
-            assert_eq!(count_pattern_matches(text, "", false), 0);
+            assert_eq!(
+                count_pattern_matches(text, &Pattern::new(String::new()), false),
+                0
+            );
             for pattern in patterns {
+                let prepared = Pattern::new(pattern.to_owned());
                 for whole_word in [false, true] {
-                    let count = count_pattern_matches(text, pattern, whole_word);
+                    let count = count_pattern_matches(text, &prepared, whole_word);
                     assert_eq!(count, plain(text, pattern, whole_word), "{pattern:?}");
                     matches += count;
                 }
