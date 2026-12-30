@@ -8,6 +8,7 @@
 
 use assert_cmd::assert::OutputAssertExt;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 mod common;
@@ -195,6 +196,9 @@ fn temp_dirs_are_removed_when_their_thread_exits() {
 /// `hostile_env_probe` from a no-op into the real check.
 const PROBE_HOME: &str = "HM_HERMETIC_PROBE_HOME";
 
+/// What the `git` wrapper of that test writes wherever it is let.
+const GIT_WRAPPER_FILE: &str = "git-wrapper.log";
+
 /// Ordinary CI runs with a clean environment, so nothing else would notice if
 /// `hermetic_hm()` stopped scrubbing `HIVE_MEMORY_*` or sandboxing XDG, or if
 /// `common::git()` stopped dropping `GIT_DIR`: the only symptom would be writes
@@ -241,8 +245,28 @@ fn hostile_caller_environment_cannot_redirect_hm() {
     let sentinel_git_config = sentinel_repo.join(".git/config");
     let sentinel_before = fs::read(&sentinel_git_config).expect("read sentinel git config");
 
+    // A caller's `git` can be a wrapper that keeps files of its own in the home
+    // and XDG dirs it is given. This one always does, in the home and in
+    // `XDG_STATE_HOME`.
+    let wrapper_dir = common::temp_dir("git-wrapper");
+    let wrapper = wrapper_dir.join("git");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nset -e\nmkdir -p \"$XDG_STATE_HOME\"\n\
+             : >\"$HOME/{GIT_WRAPPER_FILE}\"\n: >\"$XDG_STATE_HOME/{GIT_WRAPPER_FILE}\"\n\
+             PATH=${{PATH#*:}}\nexec git \"$@\"\n"
+        ),
+    )
+    .expect("write git wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod git wrapper");
+    let mut path = wrapper_dir.into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").expect("PATH"));
+
     let output = std::process::Command::new(std::env::current_exe().expect("test binary path"))
         .args(["--exact", "hostile_env_probe", "--test-threads=1"])
+        .env("PATH", path)
         .env(PROBE_HOME, &home)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -263,8 +287,8 @@ fn hostile_caller_environment_cannot_redirect_hm() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // Only the traps planted above may exist; anything else was written by a
-    // spawned process.
+    // Only the traps planted above may exist. `git` had another home, so `hm`
+    // wrote anything else, or `git` followed the caller's XDG dirs.
     let planted = [
         trap_config.clone(),
         home.join(".config"),
@@ -309,19 +333,29 @@ fn hostile_env_probe() {
     let repo = dir.join("repo");
     let repo_arg = repo.to_str().expect("utf8 repo");
     let remote = "https://example.invalid/probe.git";
-    common::git()
-        .args(["init", "-q", repo_arg])
-        .assert()
-        .success();
-    common::git()
+    // What the caller's `git` keeps in its home is not `hm`'s doing. A home of
+    // its own leaves the caller's home to show only what `hm` writes.
+    let git_home = dir.join("git-home");
+    fs::create_dir(&git_home).expect("create git home");
+    let git = || {
+        let mut command = common::git();
+        command.env("HOME", &git_home);
+        command
+    };
+    git().args(["init", "-q", repo_arg]).assert().success();
+    git()
         .args(["-C", repo_arg, "remote", "add", "origin", remote])
         .assert()
         .success();
-    let url = common::git()
+    let url = git()
         .args(["-C", repo_arg, "remote", "get-url", "origin"])
         .output()
         .expect("git remote get-url");
     assert_eq!(String::from_utf8_lossy(&url.stdout).trim(), remote);
+    assert!(
+        git_home.join(GIT_WRAPPER_FILE).exists(),
+        "the caller's git wrapper did not run"
+    );
 
     let store = dir.join("store");
     let config = dir.join("config.toml");
