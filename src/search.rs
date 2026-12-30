@@ -2934,21 +2934,50 @@ mod tests {
     }
 
     #[test]
-    fn scoring_memories_prepares_no_search_again() {
+    fn more_memories_prepare_no_more_searches() {
+        // Counts `Pattern::new` over the whole path of a prompt: neither parsing
+        // the query again nor preparing its words again for a memory may return.
         let registry = entity::EntityRegistry::builtin();
-        let query = SearchQuery::parse("how do releases of the harbor get verified", &registry)
-            .expect("query");
-        let prepared = PREPARED_PATTERNS.with(std::cell::Cell::get);
-        assert!(prepared > query.terms.len(), "only {prepared} prepared");
+        let query = "how do releases of the harbor get verified";
+        let prepared = |memories: usize| {
+            let entries = (0..memories)
+                .flat_map(|number| {
+                    let hit = format!("Releases of harbor {number} are verified.\nSecond line.");
+                    [hit, format!("Something else {number}.")]
+                })
+                .enumerate()
+                .map(|(id, body)| {
+                    search_entry(&id.to_string(), &body, "2026-06-10T00:00:00Z", Vec::new())
+                })
+                .collect::<Vec<_>>();
+            let before = PREPARED_PATTERNS.with(std::cell::Cell::get);
+            let hits = search_local_index(
+                SearchInput {
+                    store_root: Path::new("unused"),
+                    entries: &entries,
+                    query,
+                    scopes: &[],
+                    sources: &["remembered".to_owned()],
+                    include_inbox: false,
+                    agent_id: None,
+                    project_id: None,
+                    limit: 128,
+                },
+                &registry,
+                &BTreeMap::new(),
+            )
+            .expect("search");
+            assert_eq!(hits.len(), memories);
+            let recall = RecallQuery::parse(query, &registry).expect("recall query");
+            for hit in &hits {
+                assert_eq!(recall.evidence(&hit.entry), RecallEvidence::Lexical);
+            }
+            PREPARED_PATTERNS.with(std::cell::Cell::get) - before
+        };
 
-        for number in 0..50 {
-            let body = format!("Releases of harbor {number} are verified.\nSecond line.");
-            assert!(score_text(&body, &query) > 0);
-            assert_eq!(score_text("something else", &query), 0);
-            assert!(matching_body_line(&body, &query).is_some());
-        }
-
-        assert_eq!(PREPARED_PATTERNS.with(std::cell::Cell::get), prepared);
+        let one = prepared(1);
+        assert!(one > 0);
+        assert_eq!(prepared(50), one);
     }
 
     #[test]
