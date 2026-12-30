@@ -1166,17 +1166,15 @@ fn count_pattern_matches(lower: &str, pattern: &str, require_right_boundary: boo
         return 0;
     }
 
-    let mut count = 0usize;
-    let mut offset = 0usize;
-    while let Some(relative_index) = lower[offset..].find(pattern) {
-        let index = offset + relative_index;
-        let end = index + pattern.len();
-        if pattern_boundary_allows(lower.as_bytes(), index, end, require_right_boundary) {
-            count += 1;
-        }
-        offset = end;
-    }
-    count
+    // Recall scans every body for every query word, so this is the hot loop of
+    // each prompt. `memmem` finds the same matches as `str::find`, left to right
+    // and without overlap, and is faster on all but the shortest texts.
+    memchr::memmem::find_iter(lower.as_bytes(), pattern.as_bytes())
+        .filter(|&start| {
+            let end = start + pattern.len();
+            pattern_boundary_allows(lower.as_bytes(), start, end, require_right_boundary)
+        })
+        .count()
 }
 
 fn pattern_boundary_allows(
@@ -4267,5 +4265,58 @@ aliases = ["deployctl", "release promotion gate"]
 
         assert_eq!(hits.len(), 1);
         assert!(hits[0].entry.body.contains("used to run cargo fmt"));
+    }
+
+    #[test]
+    fn counts_the_same_matches_as_a_search_from_match_to_match() {
+        fn plain(lower: &str, pattern: &str, whole_word: bool) -> usize {
+            let (mut count, mut offset) = (0, 0);
+            while let Some(found) = lower[offset..].find(pattern) {
+                let start = offset + found;
+                offset = start + pattern.len();
+                count += usize::from(pattern_boundary_allows(
+                    lower.as_bytes(),
+                    start,
+                    offset,
+                    whole_word,
+                ));
+            }
+            count
+        }
+        let long = format!("{}lint {}", "lintlint-".repeat(3_000), "é".repeat(5_000));
+        let texts = [
+            "",
+            "lint",
+            "relint lint linting LINT lint.",
+            "aaaaaaa aa aaa",
+            "größe größer lint-größe 日本語日本 é",
+            "a\0b a\0b",
+            &long,
+        ];
+        let patterns = [
+            "lint",
+            "a",
+            "aa",
+            "aaa",
+            "größe",
+            "é",
+            "日本",
+            "a\0b",
+            " ",
+            "-",
+            "lintlint-lint",
+        ];
+        let mut matches = 0;
+        for text in texts {
+            assert_eq!(count_pattern_matches(text, "", false), 0);
+            for pattern in patterns {
+                for whole_word in [false, true] {
+                    let count = count_pattern_matches(text, pattern, whole_word);
+                    assert_eq!(count, plain(text, pattern, whole_word), "{pattern:?}");
+                    matches += count;
+                }
+            }
+        }
+        assert!(matches > 3_000, "only {matches} matches");
     }
 }

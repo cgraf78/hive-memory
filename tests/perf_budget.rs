@@ -1,7 +1,9 @@
 use hive_memory::config::Sensitivity;
+use hive_memory::index;
 use hive_memory::note::{self, Confidence};
 use hive_memory::outbox;
 use hive_memory::store::{self, StoreInitOptions};
+use hive_memory::supersession;
 use hive_memory::write::{AtomicWriteOptions, FsyncPolicy};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -49,6 +51,9 @@ const FLUSH_100_ITEM_BUDGET_MS: u128 = 2_000;
 // exec git. Generous enough to absorb process startup on a busy CI host.
 const PROJECT_RESOLUTION_WARM_BUDGET_MS: u128 = 300;
 const SLOW_GIT_SHIM_SLEEP_SECS: u64 = 5;
+// Long memories full of words like "old" and "now" are normal in a lived-in store.
+// Reading both bodies again for every pair took seconds here.
+const SUPERSESSION_LONG_BODIES_BUDGET_MS: u128 = 200;
 const PERF_BUDGET_MULTIPLIER_ENV: &str = "HIVE_MEMORY_PERF_BUDGET_MULTIPLIER";
 
 fn temp_dir(name: &str) -> TempDir {
@@ -378,6 +383,61 @@ fn hook_prompt_submit_recall_stays_within_warm_budget() {
         prompt_p95 <= prompt_budget,
         "hm hook prompt-submit recall p95 {prompt_p95}ms exceeded {prompt_budget}ms"
     );
+}
+
+#[test]
+#[ignore = "CI runs timing budgets explicitly in release mode"]
+fn supersession_of_long_memories_stays_within_budget() {
+    // A full heuristic window in which every record can be either side of a
+    // pair. All share one topic but none the two that hiding a record takes, so
+    // no pair ends the search early.
+    let entries = (0..256)
+        .map(|number| {
+            let filler = format!("detail{number}x ").repeat(400);
+            let body = format!("The harbor used to be old and is now current. {filler}");
+            synthetic_entry(number, body)
+        })
+        .collect::<Vec<_>>();
+    let entries = entries.iter().collect::<Vec<_>>();
+
+    let p95 = p95_ms(repeat(RUNS, || {
+        let hidden = supersession::suppressed_ids(&entries, Some("which harbor is current"));
+        assert!(hidden.is_empty());
+    }));
+    eprintln!("supersession of 256 long memories p95: {p95}ms");
+
+    let budget = budget_ms(SUPERSESSION_LONG_BODIES_BUDGET_MS);
+    assert!(
+        p95 <= budget,
+        "supersession of long memories p95 {p95}ms exceeded {budget}ms"
+    );
+}
+
+/// An index row that only the given body and its age tell from the others.
+fn synthetic_entry(number: usize, body: String) -> index::IndexEntry {
+    index::IndexEntry {
+        id: format!("long-{number}"),
+        store_id: "perf".to_owned(),
+        entry_kind: note::EntryKind::Remember,
+        scope: "global".to_owned(),
+        project_id: None,
+        audience: Vec::new(),
+        tags: Vec::new(),
+        subject: None,
+        confidence: Confidence::High,
+        valid_from: None,
+        valid_to: None,
+        supersedes: Vec::new(),
+        kind: None,
+        entities: Vec::new(),
+        classified: None,
+        agent_id: "perf".to_owned(),
+        host_id: "perf".to_owned(),
+        created_at: format!("2026-06-01T00:{:02}:{:02}Z", number / 60, number % 60),
+        body,
+        note_path: format!("inbox/notes/long-{number}.md"),
+        event_path: None,
+    }
 }
 
 #[test]
