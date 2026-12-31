@@ -23,6 +23,7 @@ context_sources = ["curated", "remembered"]
 search_backend = "lexical"
 context_strategy = "adaptive"
 hook_context_max_tokens = 4000
+recall_cutoff_log_ms = 5
 
 [privacy]
 secret_refuses_cloud_roots = true

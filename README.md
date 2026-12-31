@@ -355,6 +355,16 @@ byte/4 estimate in v1). The selection strategy is set by
 `--if-changed` suppresses output when the session already saw the same
 selection, which keeps hook output quiet.
 
+### Trial of a relevance cutoff
+
+With the `tantivy` backend, `hm hook prompt-submit` also scores how well each
+memory it sent fits the whole prompt, and logs what a cutoff would have kept or
+dropped. The log only prepares a later decision: every delivery stays as it is.
+It lives in `state_dir/recall-cutoff/`, is readable only by you, holds memory
+ids and scores but no text, and expires after 30 days. Turn it off with
+`recall_cutoff_log_ms = 0` under `[defaults]`; any other value is the longest
+time in milliseconds that a prompt waits for it.
+
 ### Classification
 
 `hm classify` runs an optional background pass that asks a model backend to set
@@ -670,6 +680,7 @@ context_sources = ["curated", "remembered"]
 search_backend = "lexical"     # or "tantivy" for BM25 full-text
 context_strategy = "adaptive"  # adaptive | recency | relevance
 hook_context_max_tokens = 4000
+recall_cutoff_log_ms = 5       # 0 = off; see "Trial of a relevance cutoff"
 
 [privacy]
 secret_refuses_cloud_roots = true

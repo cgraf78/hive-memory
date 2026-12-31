@@ -23,6 +23,7 @@
 //! through it; that wiring is a separate change so each step is measured on its
 //! own.
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -30,7 +31,8 @@ use tantivy::collector::TopDocs;
 use tantivy::directory::MmapDirectory;
 use tantivy::query::QueryParser;
 use tantivy::schema::{Field, STORED, STRING, Schema, TEXT, Value};
-use tantivy::{Index, IndexWriter, ReloadPolicy, TantivyDocument};
+use tantivy::tokenizer::{TextAnalyzer, TokenStream};
+use tantivy::{Index, IndexWriter, ReloadPolicy, Searcher, TantivyDocument, Term};
 
 /// Schema version for the search-document contract and Tantivy field layout.
 ///
@@ -92,7 +94,7 @@ pub struct SearchManifest {
 
 /// A retrieval failure. Tantivy errors are flattened to a message because the
 /// caller only needs to report or fall back, not branch on engine internals.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum RetrievalError {
     /// The Tantivy engine or its directory backend failed.
     Engine(String),
@@ -317,16 +319,7 @@ impl SearchIndex {
             return Ok(Vec::new());
         }
 
-        let reader = self
-            .index
-            .reader_builder()
-            // Each query builds and consumes one fresh reader. Automatic
-            // commit watching cannot make that reader fresher, and its
-            // asynchronous meta-file callback can outlive this method.
-            .reload_policy(ReloadPolicy::Manual)
-            .try_into()
-            .map_err(|err| RetrievalError::Engine(err.to_string()))?;
-        let searcher = reader.searcher();
+        let searcher = self.searcher()?;
 
         let mut parser = QueryParser::for_index(
             &self.index,
@@ -362,6 +355,35 @@ impl SearchIndex {
             }
         }
         Ok(hits)
+    }
+
+    fn searcher(&self) -> Result<Searcher, RetrievalError> {
+        let reader = self
+            .index
+            .reader_builder()
+            // Each query builds and consumes one fresh reader. Automatic
+            // commit watching cannot make that reader fresher, and its
+            // asynchronous meta-file callback can outlive this method.
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()
+            .map_err(|err| RetrievalError::Engine(err.to_string()))?;
+        Ok(reader.searcher())
+    }
+
+    /// Count in how many indexed bodies a word occurs.
+    pub fn word_frequencies(&self) -> Result<WordFrequencies, RetrievalError> {
+        let searcher = self.searcher()?;
+        let analyzer = self
+            .index
+            .tokenizer_for_field(self.fields.body)
+            .map_err(|err| RetrievalError::Engine(err.to_string()))?;
+        Ok(WordFrequencies {
+            memories: searcher.num_docs(),
+            searcher,
+            body: self.fields.body,
+            analyzer,
+            known: HashMap::new(),
+        })
     }
 
     /// Read the persisted manifest for a directory-backed index, if any.
@@ -429,6 +451,50 @@ fn dir_is_empty(dir: &Path) -> bool {
     std::fs::read_dir(dir)
         .map(|mut entries| entries.next().is_none())
         .unwrap_or(true)
+}
+
+/// How many indexed bodies hold a word, read from one snapshot of the index.
+///
+/// This is the rarity that BM25 itself ranks with. Each word is looked up once.
+pub struct WordFrequencies {
+    searcher: Searcher,
+    body: Field,
+    analyzer: TextAnalyzer,
+    memories: u64,
+    known: HashMap<String, u64>,
+}
+
+impl WordFrequencies {
+    /// Number of indexed memories.
+    pub fn memories(&self) -> u64 {
+        self.memories
+    }
+
+    /// Distinct words of `text`, split and lowercased like an indexed body.
+    pub fn words(&mut self, text: &str) -> BTreeSet<String> {
+        let mut words = BTreeSet::new();
+        let mut stream = self.analyzer.token_stream(text);
+        while let Some(token) = stream.next() {
+            if !words.contains(&token.text) {
+                words.insert(token.text.clone());
+            }
+        }
+        words
+    }
+
+    /// Number of indexed memories whose body holds `word`, as [`Self::words`]
+    /// spells it.
+    pub fn memories_with(&mut self, word: &str) -> Result<u64, RetrievalError> {
+        if let Some(count) = self.known.get(word) {
+            return Ok(*count);
+        }
+        let count = self
+            .searcher
+            .doc_freq(&Term::from_field_text(self.body, word))
+            .map_err(|err| RetrievalError::Engine(err.to_string()))?;
+        self.known.insert(word.to_owned(), count);
+        Ok(count)
+    }
 }
 
 /// Strip Tantivy query-syntax metacharacters and collapse whitespace so raw

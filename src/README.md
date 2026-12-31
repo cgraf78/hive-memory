@@ -36,6 +36,8 @@ This directory owns the `hm` CLI and library implementation.
   candidate facts for staging, and `reconcile.rs` decides mem0-style
   ADD/UPDATE/DELETE/NOOP operations; the command layer applies them.
 - `hook.rs` owns agent lifecycle hook session state and the prompt heuristic.
+- `recall_cutoff.rs` owns the trial of a relevance cutoff for prompt deliveries:
+  its score and its private log. It never changes a delivery.
 - `outbox.rs` owns the durable local offline outbox and `hm flush`.
 - `doctor.rs` and `secret.rs` own operational diagnostics/repairs and write-path
   secret detection.

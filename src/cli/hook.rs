@@ -11,7 +11,7 @@ use clap::{Args, Subcommand};
 use hive_memory::config::Config;
 use hive_memory::{
     classify, context as memory_context, hook as memory_hook, index, inject, path as memory_path,
-    search, write,
+    recall_cutoff, search, write,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -331,6 +331,73 @@ fn ids(output: &memory_context::ContextOutput) -> Vec<String> {
         .iter()
         .map(|section| section.id.clone())
         .collect()
+}
+
+/// The memories `output` carries whole, for the recall-cutoff log.
+fn delivered(
+    output: &memory_context::ContextOutput,
+    selection: recall_cutoff::Selection,
+) -> Vec<recall_cutoff::Delivered> {
+    output
+        .sections
+        .iter()
+        .map(|section| recall_cutoff::Delivered {
+            id: section.id.clone(),
+            project_id: section.project_id.clone(),
+            body: section.body.clone(),
+            selection,
+        })
+        .collect()
+}
+
+/// Log what a relevance cutoff would keep and drop of `delivered`.
+///
+/// Only for the end of a prompt hook, after its answer was written. The caller
+/// uses that answer only when `hm` ends soon and with success, so nothing here
+/// may block or fail the hook: a thread of its own does the work, and the hook
+/// neither waits for a lock or a slow disk nor sees a panic. When the time is
+/// up, the process ends with the thread, and this delivery has no line.
+fn log_recall_cutoff(
+    config: &Config,
+    context: &CliContext,
+    prepared: PreparedPromptRecall,
+    prompt: String,
+    delivered: Vec<recall_cutoff::Delivered>,
+) {
+    let limit = std::time::Duration::from_millis(u64::from(config.defaults.recall_cutoff_log_ms));
+    if limit.is_zero() || !super::search::uses_tantivy(config) || delivered.is_empty() {
+        return;
+    }
+    let index_dir = super::search::tantivy_index_dir(config, &prepared.store_name);
+    let state_dir = config.state_dir.clone();
+    let agent = resolve_agent_id(context.as_agent.clone());
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    // Scoring gets most of the time and can then still log that it was too slow.
+    let work = move || {
+        // Dropped when the thread ends in any way, which ends the wait below.
+        let _done = done;
+        let logged = recall_cutoff::judge(
+            &index_dir,
+            agent,
+            &prompt,
+            prepared.project_id.as_deref(),
+            &delivered,
+            limit.mul_f64(0.8),
+        )
+        .map_err(|err| err.to_string())
+        .and_then(|record| match record {
+            Some(record) => {
+                recall_cutoff::append(&state_dir, &record).map_err(|err| err.to_string())
+            }
+            None => Ok(()),
+        });
+        if let Err(err) = logged {
+            eprintln!("warning: recall-cutoff log skipped: {err}");
+        }
+    };
+    // Without a thread, `work` and with it `done` are gone: no wait either.
+    let _worker = std::thread::Builder::new().spawn(work);
+    let _ = finished.recv_timeout(limit);
 }
 
 /// Delivery tracking for one hook invocation (`--delivery`).
@@ -683,6 +750,7 @@ fn run_prompt_submit(args: HookPromptSubmitArgs, context: CliContext) -> Result<
     let mut context_emitted = false;
     let mut deferred = None;
     let mut delivery = None;
+    let mut sent = Vec::new();
     let (recall, refresh_store) = if let Some(tracker) = &tracker {
         let (selection, recall, refresh_store) =
             tracked_prompt_selection(&config, &context, path_hint.as_deref(), tracker, &prepared)?;
@@ -692,6 +760,7 @@ fn run_prompt_submit(args: HookPromptSubmitArgs, context: CliContext) -> Result<
             actions.push(HookAction::new("inject_context", selection.body));
             context_emitted = true;
             report.emitted_ids = selection.emitted_ids;
+            sent = selection.delivered;
         }
         if context_emitted || context_transition {
             deferred = Some(selection.update);
@@ -708,9 +777,10 @@ fn run_prompt_submit(args: HookPromptSubmitArgs, context: CliContext) -> Result<
             &prepared,
             args.delivery.max_context_bytes,
         )?;
-        if let Some(action) = context_action {
+        if let Some((action, memories)) = context_action {
             context_emitted = true;
             actions.push(action);
+            sent = memories;
         }
 
         let recall = if context_emitted {
@@ -724,9 +794,10 @@ fn run_prompt_submit(args: HookPromptSubmitArgs, context: CliContext) -> Result<
                 &prepared,
                 args.delivery.max_context_bytes,
             )?;
-            if let Some(action) = action {
+            if let Some((action, memories)) = action {
                 context_emitted = true;
                 actions.push(action);
+                sent = memories;
             }
             Some(report)
         };
@@ -788,6 +859,7 @@ fn run_prompt_submit(args: HookPromptSubmitArgs, context: CliContext) -> Result<
         BackgroundRefreshTarget::One(refresh_store.unwrap_or(periodic_refresh_store)),
         None,
     );
+    log_recall_cutoff(&config, &context, prepared, args.text, sent);
 
     Ok(())
 }
@@ -1330,6 +1402,9 @@ fn prompt_context_output(
     Ok(Some((subset.output, filtered_key)))
 }
 
+/// What an untracked prompt hook sends, and the memories in it.
+type LegacyEmission = (HookAction, Vec<recall_cutoff::Delivered>);
+
 fn hook_context_action_if_changed(
     config: &Config,
     context: &CliContext,
@@ -1337,7 +1412,7 @@ fn hook_context_action_if_changed(
     session_id: Option<&str>,
     prepared: &PreparedPromptRecall,
     max_bytes: Option<usize>,
-) -> Result<(Option<HookAction>, Option<String>)> {
+) -> Result<(Option<LegacyEmission>, Option<String>)> {
     let Some(session_id) = session_id else {
         return Ok((None, None));
     };
@@ -1390,8 +1465,9 @@ fn hook_context_action_if_changed(
         &hook_options(config),
     )?;
 
+    let memories = delivered(&output, recall_cutoff::Selection::Context);
     Ok((
-        Some(HookAction::new("inject_context", output.markdown)),
+        Some((HookAction::new("inject_context", output.markdown), memories)),
         refresh_store,
     ))
 }
@@ -1503,6 +1579,7 @@ fn tracked_context_selection(
 struct TrackedPromptSelection {
     body: String,
     emitted_ids: Vec<String>,
+    delivered: Vec<recall_cutoff::Delivered>,
     update: memory_hook::DeliveryUpdate,
     report: HookDeliveryReport,
 }
@@ -1525,6 +1602,7 @@ fn tracked_prompt_selection(
     let mut selection = TrackedPromptSelection {
         body: String::new(),
         emitted_ids: Vec::new(),
+        delivered: Vec::new(),
         update: memory_hook::DeliveryUpdate {
             epoch: tracker.state.context_epoch,
             ..memory_hook::DeliveryUpdate::default()
@@ -1547,6 +1625,8 @@ fn tracked_prompt_selection(
             if selected.emitted {
                 selection.body = selected.output.markdown.clone();
                 selection.emitted_ids = ids(&selected.output);
+                selection.delivered =
+                    delivered(&selected.output, recall_cutoff::Selection::Context);
                 return Ok((
                     selection,
                     HookRecallReport::skipped("context-selection-changed"),
@@ -1567,6 +1647,7 @@ fn tracked_prompt_selection(
             selection.report.omitted += recalled.omitted;
             selection.body = recalled.output.markdown.clone();
             selection.emitted_ids = ids(&recalled.output);
+            selection.delivered = delivered(&recalled.output, recall_cutoff::Selection::Recall);
             merge_recall_update(&mut selection.update, update);
         }
         return Ok((selection, recall, refresh_store));
@@ -1602,6 +1683,10 @@ fn tracked_prompt_selection(
         if selected.emitted {
             selection.body.push_str(&selected.output.markdown);
             selection.emitted_ids.extend(ids(&selected.output));
+            selection.delivered.extend(delivered(
+                &selected.output,
+                recall_cutoff::Selection::Context,
+            ));
         }
     }
     if let Some((recalled, update)) = recalled {
@@ -1610,6 +1695,10 @@ fn tracked_prompt_selection(
         }
         selection.body.push_str(&recalled.output.markdown);
         selection.emitted_ids.extend(ids(&recalled.output));
+        selection.delivered.extend(delivered(
+            &recalled.output,
+            recall_cutoff::Selection::Recall,
+        ));
         merge_recall_update(&mut selection.update, update);
         selection.report.skipped_over_budget += recalled.over_budget;
         selection.report.omitted += recalled.omitted;
@@ -1710,7 +1799,7 @@ fn hook_prompt_recall_action(
     session_id: Option<&str>,
     prepared: &PreparedPromptRecall,
     max_bytes: Option<usize>,
-) -> Result<(Option<HookAction>, HookRecallReport)> {
+) -> Result<(Option<LegacyEmission>, HookRecallReport)> {
     let Some(session_id) = session_id else {
         return Ok((None, HookRecallReport::skipped("no-session-id")));
     };
@@ -1742,8 +1831,12 @@ fn hook_prompt_recall_action(
     )?;
     recall.retrieval_ms += started.elapsed().as_millis();
 
+    let memories = delivered(&selection.output, recall_cutoff::Selection::Recall);
     Ok((
-        Some(HookAction::new("inject_context", selection.output.markdown)),
+        Some((
+            HookAction::new("inject_context", selection.output.markdown),
+            memories,
+        )),
         recall,
     ))
 }
