@@ -45,6 +45,11 @@ impl Fixture {
     /// [`Fixture::new`] with another context strategy. Under `relevance`,
     /// reference memories are search-only: only prompt recall shows them.
     fn with_strategy(name: &str, strategy: &str) -> Self {
+        Self::with_defaults(name, &format!("context_strategy = \"{strategy}\""))
+    }
+
+    /// [`Fixture::new`] with other `[defaults]` lines.
+    fn with_defaults(name: &str, defaults: &str) -> Self {
         let dir = temp_dir(name);
         let config = dir.join("config.toml");
         let personal = dir.join("personal");
@@ -71,12 +76,12 @@ impl Fixture {
                 root = "{}"
 
                 [defaults]
-                context_strategy = "{}"
+                {}
                 "#,
                 state.display(),
                 state.join("cache").display(),
                 personal.display(),
-                strategy
+                defaults
             ),
         )
         .expect("write config");
@@ -2021,4 +2026,355 @@ fn memory_above_the_context_budget_does_not_hide_the_rest() {
             "{session}: {body}"
         );
     }
+}
+
+/// Every way an agent's adapter asks for memories at a prompt, and caps that
+/// leave some of them out.
+const DELIVERY_MODES: &[(&str, &[&str])] = &[
+    ("untracked", &[]),
+    ("untracked-cut", &["--max-context-bytes", "900"]),
+    ("persistent", PERSISTENT),
+    (
+        "persistent-cut",
+        &["--delivery", "persistent", "--max-context-bytes", "900"],
+    ),
+    (
+        "persistent-json",
+        &[
+            "--delivery",
+            "persistent",
+            "--max-context-bytes",
+            "10000",
+            "--context-size",
+            "json",
+        ],
+    ),
+    (
+        "turn",
+        &["--delivery", "turn", "--max-context-bytes", "16384"],
+    ),
+];
+
+/// A prompt whose words must not reach the log.
+const CUTOFF_PROMPT: &str = "Which zephyrine release checklist does the quicksilver rollout need?";
+/// A memory that is new after the first prompt of a session.
+const CUTOFF_LATE: &str = "The quicksilver rollout follows the zephyrine release calendar.";
+
+/// Fixture with a BM25 index and `limit_ms` for the log. A test of what is
+/// logged gives it plenty of time, so that a busy machine cannot fail it.
+fn cutoff_fixture(name: &str, limit_ms: u32) -> Fixture {
+    Fixture::with_defaults(
+        name,
+        &format!(
+            "context_strategy = \"recency\"\nsearch_backend = \"tantivy\"\n\
+             recall_cutoff_log_ms = {limit_ms}"
+        ),
+    )
+}
+const AMPLE_MS: u32 = 60_000;
+
+/// Records of the recall-cutoff log, over all its day files.
+fn cutoff_log(fx: &Fixture) -> Vec<Value> {
+    let Ok(entries) = fs::read_dir(fx.state.join("recall-cutoff")) else {
+        return Vec::new();
+    };
+    let mut paths = entries
+        .map(|entry| entry.expect("entry").path())
+        .collect::<Vec<_>>();
+    paths.sort();
+    paths
+        .iter()
+        .flat_map(|path| {
+            fs::read_to_string(path)
+                .expect("log")
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("log line"))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// `response` without its only field that differs from run to run.
+fn without_timing(mut response: Value) -> Value {
+    if let Some(recall) = response["recall"].as_object_mut() {
+        recall.remove("retrieval_ms");
+    }
+    response
+}
+
+/// Verdicts the log must hold for `response`: the ids in the order the agent
+/// got them, with the selection each came from, scored as the library scores
+/// the text in the answer.
+fn expected_verdicts(fx: &Fixture, response: &Value, prompt: &str, project: &str) -> Vec<Value> {
+    use hive_memory::recall_cutoff::{Delivered, Selection, judge};
+    let recalled = &response["recall"]["selected_ids"];
+    let delivered = memory_blocks(&context_body(response).unwrap_or_default())
+        .into_iter()
+        .map(|(id, block)| {
+            let (_, body) = block.split_once(">\n").expect("opening tag");
+            let (body, _) = body.split_once("\n</memory>").expect("closing tag");
+            let from_recall = recalled
+                .as_array()
+                .expect("selected ids")
+                .iter()
+                .any(|recalled| *recalled == id);
+            Delivered {
+                id,
+                project_id: (body == PROJECT_B).then(|| "delivery-repo-b".to_owned()),
+                body: body.to_owned(),
+                selection: if from_recall {
+                    Selection::Recall
+                } else {
+                    Selection::Context
+                },
+            }
+        })
+        .collect::<Vec<_>>();
+    judge(
+        &fx.state.join("cache/search/personal"),
+        None,
+        prompt,
+        Some(project),
+        &delivered,
+        std::time::Duration::from_secs(60),
+    )
+    .expect("judge")
+    .map_or_else(Vec::new, |record| {
+        record
+            .memories
+            .iter()
+            .map(|verdict| serde_json::to_value(verdict).expect("verdict"))
+            .collect()
+    })
+}
+
+#[test]
+fn recall_cutoff_log_judges_exactly_what_every_delivery_mode_sent() {
+    for (mode, flags) in DELIVERY_MODES {
+        let fx = cutoff_fixture(&format!("cutoff-{mode}"), AMPLE_MS);
+        // More than the three memories of one recall, so that the changed
+        // context has some of its own to send.
+        for name in ["charlie", "delta"] {
+            fx.remember(&format!("Global delivery fact {name} is one more."), None);
+        }
+        fx.refresh();
+        let mut verdicts = Vec::new();
+        let mut cut = 0;
+        for (repo, project, prompt) in [
+            (&fx.repo_a, "delivery-repo-a", GLOBAL_TOPIC),
+            (&fx.repo_b, "delivery-repo-b", CUTOFF_PROMPT),
+            (&fx.repo_b, "delivery-repo-b", CUTOFF_PROMPT),
+        ] {
+            if !verdicts.is_empty() {
+                fx.remember(&format!("{CUTOFF_LATE} {}", verdicts.len()), None);
+                fx.refresh();
+            }
+            let before = cutoff_log(&fx).len();
+            let response = fx.prompt("s", repo, prompt, flags);
+            let expected = expected_verdicts(&fx, &response, prompt, project);
+            assert!(!expected.is_empty(), "{mode} sent nothing for {prompt}");
+
+            let log = cutoff_log(&fx);
+            assert_eq!(log.len(), before + 1, "{mode}");
+            let record = &log[before];
+            assert_eq!(record["agent"], "claude");
+            assert_eq!(record["timed_out"], false);
+            assert_eq!(record["memories"], Value::from(expected.clone()), "{mode}");
+            verdicts.extend(expected);
+            cut += response["delivery"]["skipped_over_budget"]
+                .as_u64()
+                .unwrap_or_default();
+        }
+        // Both selections and both kinds of project occurred, so the comparison
+        // above would notice if the hook mixed them up.
+        for (field, values) in [
+            ("selection", [Value::from("recall"), Value::from("context")]),
+            ("same_project", [Value::from(true), Value::from(false)]),
+        ] {
+            for value in values {
+                if *mode == "persistent-cut" && value == "context" {
+                    // Recall comes first and leaves no room under this cap.
+                    assert!(cut > 0, "the cap left nothing out");
+                    continue;
+                }
+                assert!(
+                    verdicts.iter().any(|verdict| verdict[field] == value),
+                    "{mode}: no {field} {value} in {verdicts:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn recall_cutoff_log_never_changes_an_answer() {
+    let fx = cutoff_fixture("cutoff-same-answer", AMPLE_MS);
+    let logging = fx.config.clone();
+    let silent = logging.with_file_name("silent.toml");
+    let text = fs::read_to_string(&logging).expect("config");
+    let off = text.replace(&AMPLE_MS.to_string(), "0");
+    assert_ne!(off, text);
+    fs::write(&silent, off).expect("silent config");
+
+    let answers = |config: &Path, sessions: &str| {
+        let fx = Fixture {
+            config: config.to_path_buf(),
+            state: fx.state.clone(),
+            repo_a: fx.repo_a.clone(),
+            repo_b: fx.repo_b.clone(),
+        };
+        let mut answers = Vec::new();
+        for (mode, flags) in DELIVERY_MODES {
+            let session = format!("{sessions}-{mode}");
+            for (repo, prompt) in [
+                (&fx.repo_a, DELIVERY_TOPIC),
+                (&fx.repo_a, CUTOFF_PROMPT),
+                (&fx.repo_b, CUTOFF_PROMPT),
+            ] {
+                answers.push(without_timing(fx.prompt(&session, repo, prompt, flags)));
+            }
+        }
+        answers
+    };
+
+    // The first round fills the context cache, which the header then names.
+    answers(&silent, "warm-up");
+    let off = answers(&silent, "off");
+    assert_eq!(answers(&silent, "off-again"), off, "rounds are comparable");
+    assert!(cutoff_log(&fx).is_empty(), "the switch is off");
+    let on = answers(&logging, "on");
+    assert!(!cutoff_log(&fx).is_empty(), "the switch is on");
+    // A log that cannot be written must not cost an answer either.
+    fs::remove_dir_all(fx.state.join("recall-cutoff")).expect("remove log");
+    fs::write(fx.state.join("recall-cutoff"), "in the way").expect("block log");
+    let blocked = answers(&logging, "blocked");
+
+    assert!(off.iter().any(|answer| context_body(answer).is_some()));
+    assert_eq!(on, off);
+    assert_eq!(blocked, off);
+}
+
+#[test]
+fn a_stuck_recall_cutoff_log_does_not_hold_the_hook() {
+    let fx = cutoff_fixture("cutoff-stuck", 5);
+    let dir = fx.state.join("recall-cutoff");
+    fs::create_dir(&dir).expect("log folder");
+    // Opening a pipe that nobody reads blocks forever. Two days, because the
+    // UTC date can change during the test.
+    let today = time::OffsetDateTime::now_utc().date();
+    for day in [today, today.next_day().expect("tomorrow")] {
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.join(format!("{day}.jsonl")))
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+    }
+
+    let output = cargo_bin_cmd!("hm")
+        .env("HIVE_MEMORY_SESSION_ID", "stuck")
+        .args(["--config", fx.config_str(), "hook", "prompt-submit"])
+        .args(["--project", &fx.project(&fx.repo_b)])
+        .args(["--text", CUTOFF_PROMPT, "--json"])
+        .timeout(std::time::Duration::from_secs(30))
+        .output()
+        .expect("run hook");
+
+    assert!(output.status.success(), "{output:?}");
+    let response = serde_json::from_slice(&output.stdout).expect("hook JSON");
+    assert!(context_body(&response).is_some());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_recall_cutoff_log_without_stderr_keeps_the_answer() {
+    let fx = cutoff_fixture("cutoff-no-stderr", AMPLE_MS);
+    fs::write(fx.state.join("recall-cutoff"), "in the way").expect("block log");
+    let answer = fx.state.join("answer.json");
+    // A full disk fails the log and also the warning about it, and `eprintln!`
+    // panics then.
+    let status = common::hermetic_hm_process()
+        .env("HIVE_MEMORY_SESSION_ID", "no-stderr")
+        .args(["--config", fx.config_str(), "hook", "prompt-submit"])
+        .args(["--project", &fx.project(&fx.repo_b)])
+        .args(["--text", CUTOFF_PROMPT, "--json"])
+        .stdout(fs::File::create(&answer).expect("answer file"))
+        .stderr(
+            fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .expect("full device"),
+        )
+        .status()
+        .expect("run hook");
+
+    assert_eq!(status.code(), Some(0));
+    let response = serde_json::from_slice(&fs::read(&answer).expect("answer")).expect("hook JSON");
+    assert!(context_body(&response).is_some());
+}
+
+#[test]
+fn recall_cutoff_log_holds_no_text() {
+    let fx = cutoff_fixture("cutoff-no-text", AMPLE_MS);
+    fx.prompt("s", &fx.repo_b, CUTOFF_PROMPT, &[]);
+
+    let log = cutoff_log(&fx);
+    assert_eq!(log.len(), 1, "{log:?}");
+    let keys = |value: &Value| {
+        value
+            .as_object()
+            .expect("object")
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        keys(&log[0]),
+        ["agent", "at", "elapsed_us", "memories", "timed_out"]
+    );
+    for memory in log[0]["memories"].as_array().expect("memories") {
+        assert_eq!(
+            keys(memory),
+            ["id", "keep", "same_project", "score", "selection"]
+        );
+    }
+    let text = log[0].to_string();
+    for word in ["zephyrine", "checklist", "quicksilver", "alpha"] {
+        assert!(!text.contains(word), "{word} in {text}");
+    }
+}
+
+#[test]
+fn recall_cutoff_log_covers_only_prompts_with_the_index() {
+    let fx = cutoff_fixture("cutoff-start", AMPLE_MS);
+    let start = fx.session_start("s", &fx.repo_b, PERSISTENT);
+    assert!(context_body(&start).is_some());
+    assert!(cutoff_log(&fx).is_empty(), "a session start is not judged");
+
+    // The lexical backend keeps no index. One that is left from before gets old
+    // and must not be used either.
+    let text = fs::read_to_string(&fx.config).expect("config");
+    fs::write(&fx.config, text.replace("tantivy", "lexical")).expect("lexical config");
+    let response = fx.prompt("lexical", &fx.repo_b, CUTOFF_PROMPT, &[]);
+    assert!(context_body(&response).is_some());
+    assert!(!fx.state.join("recall-cutoff").exists());
+}
+
+#[test]
+fn refresh_expires_the_recall_cutoff_log_even_when_it_is_off() {
+    let fx = cutoff_fixture("cutoff-expiry", 0);
+    let dir = fx.state.join("recall-cutoff");
+    fs::create_dir(&dir).expect("log folder");
+    let now = std::time::SystemTime::now();
+    for (name, days) in [("2030-01-01.jsonl", 31), ("2030-01-02.jsonl", 29)] {
+        fs::File::create(dir.join(name))
+            .and_then(|file| {
+                file.set_modified(now - std::time::Duration::from_secs(days * 24 * 60 * 60))
+            })
+            .expect("day log");
+    }
+
+    fx.refresh();
+
+    assert!(!dir.join("2030-01-01.jsonl").exists());
+    assert!(dir.join("2030-01-02.jsonl").exists());
 }

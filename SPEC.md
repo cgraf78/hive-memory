@@ -111,6 +111,7 @@ hook_context_max_tokens = 4000
 context_cache_max_age = "7d"
 context_strategy = "adaptive" # adaptive|recency|relevance (hm context selection)
 search_backend = "lexical"    # lexical|tantivy (search/recall candidate generation)
+recall_cutoff_log_ms = 5      # time for a trial log at prompts, 0 = off (needs tantivy)
 
 [agents.codex]
 default_store = "personal"
@@ -1596,6 +1597,27 @@ Behavior:
   saved topic without logging matched values. The state API also refuses a
   detectable credential in a supplied topic. These are the existing bounded
   detectors, not a guarantee that every form of sensitive text is recognized.
+
+  With the `tantivy` backend and its index, the hook then logs what a relevance
+  cutoff would do with the memories it just sent. This is a trial: it runs after
+  the response is written and never changes a delivery. One line per response
+  that carries whole memories goes to `state_dir/recall-cutoff/<UTC date>.jsonl`
+  (folder `0700`, files `0600`): time, agent id, scoring time, and for each
+  memory its id, selection (`recall` or `context`), score, project match, and
+  whether the cutoff keeps it. No text of a prompt or a memory is logged.
+
+  The score is the cosine of the words that the prompt and the memory's body
+  share, weighted by their rarity in the index (0 to 1). Tags and subject do not
+  count, so a memory that recall found only by them scores low. The cutoff is
+  0.07 for a memory of the current project (equal id) and 0.10 for any other.
+
+  `[defaults].recall_cutoff_log_ms` (default 5) is the longest time the hook
+  waits for the log; `0` turns it off. Keep it far below the time limit of the
+  hook's caller, which would otherwise discard the response. Scoring gives up
+  after 80% of it and logs `timed_out = true` without memories; a log that is
+  not written in time is lost. A failure to score or log changes neither the
+  response nor the exit status. A day's file stops growing at 1 MiB, and index
+  refresh removes files older than 30 days.
 
   It also runs the durable-memory intent heuristic and
   records `memory-pending` when the heuristic matches, together with the

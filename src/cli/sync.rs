@@ -7,7 +7,7 @@ use crate::{
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use hive_memory::config::Config;
-use hive_memory::{hook as memory_hook, index, outbox, path as memory_path, write};
+use hive_memory::{hook as memory_hook, index, outbox, path as memory_path, recall_cutoff, write};
 use std::time::{Duration, Instant};
 
 /// Hard ceiling for detached refresh children. They may be killed at any time:
@@ -571,6 +571,9 @@ fn perform_background(
     })
 }
 
+/// How long hook session state and the recall-cutoff log are kept.
+const HOOK_STATE_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
 struct IndexRefreshReport {
     maintained: usize,
     current: usize,
@@ -594,11 +597,11 @@ fn refresh_indexes(
     if let Err(err) = index::prune_orphaned_temporary_indexes(&config.cache_dir) {
         eprintln!("warning: orphaned index cleanup skipped: {err}");
     }
-    if let Err(err) = memory_hook::prune_inactive_runs(
-        &config.state_dir,
-        std::time::Duration::from_secs(30 * 24 * 60 * 60),
-    ) {
+    if let Err(err) = memory_hook::prune_inactive_runs(&config.state_dir, HOOK_STATE_RETENTION) {
         eprintln!("warning: inactive hook-run cleanup skipped: {err}");
+    }
+    if let Err(err) = recall_cutoff::prune(&config.state_dir, HOOK_STATE_RETENTION) {
+        eprintln!("warning: recall-cutoff log cleanup skipped: {err}");
     }
     let mut maintained = 0usize;
     let mut current_indexes = 0usize;

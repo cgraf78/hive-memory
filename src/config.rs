@@ -46,6 +46,7 @@ const DEFAULTS_KEYS: &[&str] = &[
     "context_cache_max_age",
     "context_strategy",
     "search_backend",
+    "recall_cutoff_log_ms",
 ];
 const AGENT_KEYS: &[&str] = &[
     "default_store",
@@ -227,6 +228,11 @@ pub struct DefaultsConfig {
     /// recall). Stored as a string so an unrecognized value degrades to the
     /// lexical default instead of failing.
     pub search_backend: String,
+    /// Longest time in milliseconds that a prompt hook waits for the log of what
+    /// a relevance cutoff would keep and drop of the memories it delivered (see
+    /// `recall_cutoff`). `0` turns the log off. It never changes a delivery, and
+    /// it needs the `tantivy` backend's index.
+    pub recall_cutoff_log_ms: u32,
 }
 
 /// Background LLM classification policy.
@@ -956,6 +962,7 @@ impl DefaultsConfig {
                 .context_strategy
                 .unwrap_or_else(|| "adaptive".to_owned()),
             search_backend: raw.search_backend.unwrap_or_else(|| "lexical".to_owned()),
+            recall_cutoff_log_ms: raw.recall_cutoff_log_ms.unwrap_or(5),
         }
     }
 }
@@ -1152,6 +1159,7 @@ struct RawDefaultsConfig {
     context_cache_max_age: Option<String>,
     context_strategy: Option<String>,
     search_backend: Option<String>,
+    recall_cutoff_log_ms: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1667,6 +1675,7 @@ mod tests {
         // withholds explicitly non-startup kinds and never drops untagged
         // content, so the default can raise precision without regressing recall.
         assert_eq!(loaded.config.defaults.context_strategy, "adaptive");
+        assert_eq!(loaded.config.defaults.recall_cutoff_log_ms, 5);
         assert_eq!(
             loaded.config.offline,
             OfflineConfig {
@@ -1911,6 +1920,7 @@ mod tests {
             hook_context_max_tokens = 1234
             context_cache_max_age = "2d"
             context_strategy = "relevance"
+            recall_cutoff_log_ms = 0
 
             [offline]
             enabled = false
@@ -1947,6 +1957,7 @@ mod tests {
         assert_eq!(loaded.config.defaults.hook_context_max_tokens, 1234);
         assert_eq!(loaded.config.defaults.context_cache_max_age, "2d");
         assert_eq!(loaded.config.defaults.context_strategy, "relevance");
+        assert_eq!(loaded.config.defaults.recall_cutoff_log_ms, 0);
         assert_eq!(
             loaded.config.offline,
             OfflineConfig {

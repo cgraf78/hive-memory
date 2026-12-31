@@ -10,7 +10,7 @@ use hive_memory::config::Config;
 use hive_memory::{config, entity, event, index, note, outbox, retrieval, search};
 use serde::Serialize;
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use time::OffsetDateTime;
 
 /// Arguments for `hm search`.
@@ -340,12 +340,7 @@ fn run_search_backend(
     input: search::SearchInput<'_>,
     project_only: bool,
 ) -> Result<search::SearchReport> {
-    if config
-        .defaults
-        .search_backend
-        .trim()
-        .eq_ignore_ascii_case("tantivy")
-    {
+    if uses_tantivy(config) {
         match tantivy_search(config, store_name, store_root, input.clone(), project_only) {
             Ok(report) => return Ok(report),
             Err(err) => {
@@ -381,7 +376,7 @@ fn tantivy_search(
     input: search::SearchInput<'_>,
     project_only: bool,
 ) -> std::result::Result<search::SearchReport, search::SearchError> {
-    let dir = config.cache_dir.join("search").join(store_name);
+    let dir = tantivy_index_dir(config, store_name);
     let index = retrieval::SearchIndex::open_or_create_in_dir(&dir)
         .map_err(|err| search::SearchError::Retrieval(err.to_string()))?;
     let fingerprint = search::entries_fingerprint(input.entries);
@@ -413,6 +408,23 @@ fn tantivy_search(
     }
 }
 
+/// Whether the configuration selects the Tantivy backend.
+///
+/// An index on disk does not show that: it stays there, and gets old, after a
+/// change back to the lexical backend.
+pub(super) fn uses_tantivy(config: &Config) -> bool {
+    config
+        .defaults
+        .search_backend
+        .trim()
+        .eq_ignore_ascii_case("tantivy")
+}
+
+/// Folder of the persistent Tantivy index of one store.
+pub(super) fn tantivy_index_dir(config: &Config, store_name: &str) -> PathBuf {
+    config.cache_dir.join("search").join(store_name)
+}
+
 /// Canonical-free hook query over an already-published local projection.
 pub(crate) fn tantivy_search_local_if_fresh(
     config: &Config,
@@ -422,15 +434,10 @@ pub(crate) fn tantivy_search_local_if_fresh(
     registry: &hive_memory::entity::EntityRegistry,
     project_aliases: &std::collections::BTreeMap<String, String>,
 ) -> Option<Vec<search::SearchHit>> {
-    if !config
-        .defaults
-        .search_backend
-        .trim()
-        .eq_ignore_ascii_case("tantivy")
-    {
+    if !uses_tantivy(config) {
         return None;
     }
-    let dir = config.cache_dir.join("search").join(store_name);
+    let dir = tantivy_index_dir(config, store_name);
     let index = retrieval::SearchIndex::open_existing_in_dir(&dir)
         .ok()
         .flatten()?;
@@ -464,15 +471,10 @@ pub(crate) fn refresh_tantivy_index(
     store_root: &Path,
     entries: &[index::IndexEntry],
 ) {
-    if !config
-        .defaults
-        .search_backend
-        .trim()
-        .eq_ignore_ascii_case("tantivy")
-    {
+    if !uses_tantivy(config) {
         return;
     }
-    let dir = config.cache_dir.join("search").join(store_name);
+    let dir = tantivy_index_dir(config, store_name);
     let result = retrieval::SearchIndex::open_or_create_in_dir(&dir).and_then(|index| {
         let fingerprint = search::entries_fingerprint(entries);
         if index.is_fresh(&fingerprint) {
