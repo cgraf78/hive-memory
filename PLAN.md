@@ -735,8 +735,8 @@ magical:
   shell-command classifier to detect every memory write spelling.
 - `hm hook tool-complete` clears memory debt when consumed write receipts prove a
   memory write occurred.
-- `hm hook stop` reminds when memory debt remains, but never writes memory
-  itself.
+- `hm hook stop` reminds once when memory debt remains and the agent sees it
+  there, but never writes memory itself.
 - Hook entry points skip Hive Memory behavior when already running under
   `HIVE_MEMORY_HOOK_ACTIVE=1`, and `hm refresh` coalesces overlapping hook
   refreshes for the same session.

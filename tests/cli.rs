@@ -8614,6 +8614,7 @@ fn hook_stop_reminds_when_memory_pending_remains() {
 
     let mut stop = cargo_bin_cmd!("hm");
     stop.env("HIVE_MEMORY_SESSION_ID", "session-2")
+        .env("HIVE_MEMORY_STOP_REACHES_AGENT", "1")
         .args([
             "--config",
             config.to_str().expect("utf8 config"),
@@ -8625,9 +8626,7 @@ fn hook_stop_reminds_when_memory_pending_remains() {
         .success()
         .stdout(predicate::str::contains("\"event\": \"stop\""))
         .stdout(predicate::str::contains("\"kind\": \"remind\""))
-        .stdout(predicate::str::contains(
-            "durable memory intent is still pending",
-        ))
+        .stdout(predicate::str::contains(FOLLOW_UP))
         .stdout(predicate::str::contains("\"memory_pending\": true"));
 }
 
@@ -8679,7 +8678,296 @@ fn pending_prompt(config: &std::path::Path, session: &str, text: &str) -> String
     String::from_utf8(output.stdout).expect("utf8 stdout")
 }
 
-const CARRIED: &str = "durable memory intent from an earlier prompt is still pending";
+const FOLLOW_UP: &str = "an earlier prompt may have asked for something to be remembered";
+const WISH: &str = "Please remember this repo prefers cargo-dist releases.";
+
+/// Run `hm hook stop --json` for a session and return stdout. `reach` is what
+/// the adapter says about its host in `HIVE_MEMORY_STOP_REACHES_AGENT`.
+fn pending_stop(config: &std::path::Path, session: &str, reach: Option<&str>) -> String {
+    let mut env = Vec::new();
+    if let Some(reach) = reach {
+        env.push(("HIVE_MEMORY_STOP_REACHES_AGENT", reach));
+    }
+    pending_event(config, session, &env, &["stop"])
+}
+
+/// Run `hm hook EVENT... --json` for a session with `env` and return stdout.
+fn pending_event(
+    config: &std::path::Path,
+    session: &str,
+    env: &[(&str, &str)],
+    event: &[&str],
+) -> String {
+    let output = cargo_bin_cmd!("hm")
+        .env("HIVE_MEMORY_SESSION_ID", session)
+        .envs(env.iter().copied())
+        .args(["--config", config.to_str().expect("utf8 config"), "hook"])
+        .args(event)
+        .arg("--json")
+        .output()
+        .expect("run hook");
+    assert!(output.status.success(), "{event:?} failed: {output:?}");
+    String::from_utf8(output.stdout).expect("utf8 stdout")
+}
+
+/// Run `hm hook context-reset`, as an adapter does at a compaction.
+fn pending_reset(config: &std::path::Path, session: &str) {
+    cargo_bin_cmd!("hm")
+        .env("HIVE_MEMORY_SESSION_ID", session)
+        .args([
+            "--config",
+            config.to_str().expect("utf8 config"),
+            "hook",
+            "context-reset",
+        ])
+        .assert()
+        .success();
+}
+
+/// A stop that says nothing and leaves nothing pending.
+fn assert_settled(stop: &str) {
+    assert!(stop.contains("\"actions\": []"), "{stop}");
+    assert!(stop.contains("\"memory_pending\": false"), "{stop}");
+}
+
+#[test]
+fn hook_stop_reminds_an_agent_that_sees_it_once_and_then_leaves_it_alone() {
+    let (config, _, _) = pending_hook_config("hook-stop-once");
+    pending_prompt(&config, "stop-1", WISH);
+    let first = pending_stop(&config, "stop-1", Some("1"));
+    assert!(first.contains(FOLLOW_UP), "{first}");
+    assert!(first.contains("\"memory_pending\": true"), "{first}");
+
+    // The agent went on, wrote nothing and ended its turn: it has decided.
+    assert_settled(&pending_stop(&config, "stop-1", Some("1")));
+    assert_settled(&pending_stop(&config, "stop-1", Some("1")));
+
+    // Neither a later prompt nor a compaction brings the reminder back.
+    pending_reset(&config, "stop-1");
+    let next = pending_prompt(&config, "stop-1", "Fix the build.");
+    assert!(!next.contains("\"kind\": \"remind\""), "{next}");
+    assert!(next.contains("\"memory_pending\": false"), "{next}");
+    assert_settled(&pending_stop(&config, "stop-1", Some("1")));
+}
+
+#[test]
+fn hook_stop_leaves_the_follow_up_to_the_next_prompt_where_nobody_sees_it() {
+    let (config, _, _) = pending_hook_config("hook-stop-nobody");
+    pending_prompt(&config, "stop-2", WISH);
+    for _ in 0..2 {
+        let stop = pending_stop(&config, "stop-2", Some("0"));
+        assert!(stop.contains("\"actions\": []"), "{stop}");
+        assert!(stop.contains("\"memory_pending\": true"), "{stop}");
+    }
+    assert!(pending_prompt(&config, "stop-2", "Fix the build.").contains(FOLLOW_UP));
+
+    // The turn that got the follow-up settles the intent.
+    assert_settled(&pending_stop(&config, "stop-2", Some("0")));
+    pending_reset(&config, "stop-2");
+    let next = pending_prompt(&config, "stop-2", "Run the tests.");
+    assert!(!next.contains("\"kind\": \"remind\""), "{next}");
+}
+
+#[test]
+fn hook_stop_without_word_from_the_adapter_changes_nothing() {
+    // An older adapter does not say whether the agent sees the text, and a
+    // subagent's stop must not use up what its parent has to see.
+    for (session, reach) in [
+        ("stop-3a", None),
+        ("stop-3b", Some("")),
+        ("stop-3c", Some("yes")),
+    ] {
+        let (config, _, _) = pending_hook_config("hook-stop-unknown");
+        pending_prompt(&config, session, WISH);
+        let quiet = |stop: String| {
+            assert!(stop.contains("\"actions\": []"), "{stop}");
+            assert!(stop.contains("\"memory_pending\": true"), "{stop}");
+        };
+        quiet(pending_stop(&config, session, reach));
+        assert!(pending_prompt(&config, session, "Fix the build.").contains(FOLLOW_UP));
+        quiet(pending_stop(&config, session, reach));
+        // Nobody vouches that the turn is over, so a reset may bring it back.
+        pending_reset(&config, session);
+        assert!(pending_prompt(&config, session, "Continue.").contains(FOLLOW_UP));
+    }
+}
+
+#[test]
+fn hook_follow_up_that_may_not_have_arrived_is_given_again() {
+    const LOST: (&str, &str) = ("HIVE_MEMORY_REMINDER_LOST", "1");
+    let agent = ("HIVE_MEMORY_STOP_REACHES_AGENT", "1");
+    let nobody = ("HIVE_MEMORY_STOP_REACHES_AGENT", "0");
+    let (config, _, _) = pending_hook_config("hook-stop-lost");
+
+    // Lost at a stop, then at a prompt: each time the next event repeats it.
+    pending_prompt(&config, "lost-1", WISH);
+    assert!(pending_stop(&config, "lost-1", Some("1")).contains(FOLLOW_UP));
+    let again = pending_event(&config, "lost-1", &[agent, LOST], &["stop"]);
+    assert!(again.contains(FOLLOW_UP), "{again}");
+    let prompt = ["prompt-submit", "--text", "Fix the build."];
+    let next = pending_event(&config, "lost-1", &[LOST], &prompt);
+    assert!(next.contains(FOLLOW_UP), "{next}");
+    // This one arrived.
+    assert_settled(&pending_stop(&config, "lost-1", Some("1")));
+
+    // A stop that nobody sees must not clear it, and leaves it to the prompt.
+    pending_prompt(&config, "lost-2", WISH);
+    assert!(pending_event(&config, "lost-2", &[], &prompt).contains(FOLLOW_UP));
+    let stop = pending_event(&config, "lost-2", &[nobody, LOST], &["stop"]);
+    assert!(stop.contains("\"actions\": []"), "{stop}");
+    assert!(stop.contains("\"memory_pending\": true"), "{stop}");
+    assert!(pending_event(&config, "lost-2", &[], &prompt).contains(FOLLOW_UP));
+
+    // Any other value is not a loss, and without a wish there is none.
+    let zero = ("HIVE_MEMORY_REMINDER_LOST", "0");
+    assert_settled(&pending_event(
+        &config,
+        "lost-2",
+        &[nobody, zero],
+        &["stop"],
+    ));
+    assert_settled(&pending_event(&config, "lost-2", &[agent, LOST], &["stop"]));
+    let idle = pending_event(&config, "lost-2", &[LOST], &prompt);
+    assert!(!idle.contains("\"kind\": \"remind\""), "{idle}");
+}
+
+#[test]
+fn hook_stop_reminds_of_intent_that_a_compaction_interrupted() {
+    let (config, _, _) = pending_hook_config("hook-stop-compacted");
+    pending_prompt(&config, "stop-4", WISH);
+    pending_reset(&config, "stop-4");
+    assert!(pending_stop(&config, "stop-4", Some("1")).contains(FOLLOW_UP));
+
+    // Lost once more, with the turn that the reminder started.
+    pending_reset(&config, "stop-4");
+    assert!(pending_stop(&config, "stop-4", Some("1")).contains(FOLLOW_UP));
+    assert_settled(&pending_stop(&config, "stop-4", Some("1")));
+}
+
+#[test]
+fn hook_follow_up_comes_back_after_one_compaction_and_no_more() {
+    // A long turn that got the follow-up can be compacted many times.
+    for (session, reach) in [("again-1", "1"), ("again-2", "0")] {
+        let (config, _, _) = pending_hook_config("hook-follow-up-rearm");
+        for _ in 0..2 {
+            pending_prompt(&config, session, WISH);
+            let mut follow_ups = 0;
+            for _ in 0..4 {
+                let stop = pending_stop(&config, session, Some(reach));
+                let prompt = pending_prompt(&config, session, "Fix the build.");
+                follow_ups += stop.matches(FOLLOW_UP).count() + prompt.matches(FOLLOW_UP).count();
+                pending_reset(&config, session);
+            }
+            assert_eq!(follow_ups, 2, "{session}");
+            assert_settled(&pending_stop(&config, session, Some(reach)));
+        }
+    }
+}
+
+#[test]
+fn hook_new_intent_gets_its_own_second_chance_after_a_compaction() {
+    // The older intent has used up its own and is still pending.
+    let (config, _, _) = pending_hook_config("hook-follow-up-rearm-new");
+    for _ in 0..2 {
+        pending_prompt(&config, "again-3", WISH);
+        for _ in 0..2 {
+            assert!(pending_stop(&config, "again-3", Some("1")).contains(FOLLOW_UP));
+            pending_reset(&config, "again-3");
+        }
+    }
+}
+
+#[test]
+fn hook_stop_reminder_replaces_the_one_at_the_next_prompt() {
+    // The turn that the reminder started never ended, for example interrupted.
+    let (config, _, _) = pending_hook_config("hook-stop-interrupted");
+    pending_prompt(&config, "stop-5", WISH);
+    assert!(pending_stop(&config, "stop-5", Some("1")).contains(FOLLOW_UP));
+    let next = pending_prompt(&config, "stop-5", "Fix the build.");
+    assert!(!next.contains("\"kind\": \"remind\""), "{next}");
+    assert_settled(&pending_stop(&config, "stop-5", Some("1")));
+}
+
+#[test]
+fn hook_stop_reminds_of_new_intent_after_an_older_one_was_dismissed() {
+    let (config, _, _) = pending_hook_config("hook-stop-new-intent");
+    for _ in 0..2 {
+        pending_prompt(&config, "stop-6", WISH);
+        assert!(pending_stop(&config, "stop-6", Some("1")).contains(FOLLOW_UP));
+        assert_settled(&pending_stop(&config, "stop-6", Some("1")));
+    }
+}
+
+#[test]
+fn hook_stop_is_silent_after_the_write_that_its_reminder_asked_for() {
+    let (config, personal, _) = pending_hook_config("hook-stop-written");
+    init_store(&personal, "personal");
+    pending_prompt(&config, "stop-7", WISH);
+    assert!(pending_stop(&config, "stop-7", Some("1")).contains(FOLLOW_UP));
+    pending_remember(&config, "stop-7", "This repo prefers cargo-dist releases.");
+    pending_tool_complete(&config, "stop-7");
+    assert_settled(&pending_stop(&config, "stop-7", Some("1")));
+}
+
+#[test]
+fn hook_stop_reads_the_state_of_an_older_binary() {
+    // It gave the follow-up at a prompt and kept the intent pending for ever.
+    let (config, _, state) = pending_hook_config("hook-stop-legacy");
+    let run = state.join("runs/stop-8");
+    fs::create_dir_all(&run).expect("create run dir");
+    fs::write(
+        run.join("hook-state.json"),
+        r#"{"memory_pending": true, "carried_reminder_sent": true, "pending_receipt_base": 0}"#,
+    )
+    .expect("write legacy state");
+    assert_settled(&pending_stop(&config, "stop-8", Some("1")));
+}
+
+#[test]
+fn hook_stop_without_anything_to_record_leaves_the_state_alone() {
+    let (config, _, state) = pending_hook_config("hook-stop-no-write");
+    pending_prompt(&config, "stop-10", WISH);
+    let path = state.join("runs/stop-10/hook-state.json");
+    let before = fs::read(&path).expect("read state");
+    pending_stop(&config, "stop-10", None);
+    pending_stop(&config, "stop-10", Some("0"));
+    assert_eq!(fs::read(&path).expect("read state"), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn hook_stop_that_cannot_save_its_state_says_nothing_and_keeps_the_intent() {
+    use std::os::unix::fs::PermissionsExt;
+    let (config, _, state) = pending_hook_config("hook-stop-read-only");
+    pending_prompt(&config, "stop-9", WISH);
+    let run = state.join("runs/stop-9");
+    let mode = |mode| {
+        fs::set_permissions(&run, fs::Permissions::from_mode(mode)).expect("set mode");
+    };
+    mode(0o500);
+    if fs::write(run.join("probe"), "").is_ok() {
+        // Permissions do not bind this user, so there is nothing to test.
+        fs::remove_file(run.join("probe")).expect("remove probe");
+        mode(0o700);
+        return;
+    }
+    let mut stops = [(); 2]
+        .map(|()| pending_stop(&config, "stop-9", Some("1")))
+        .to_vec();
+    // Nor can it record that an earlier one was lost.
+    let lost = [
+        ("HIVE_MEMORY_STOP_REACHES_AGENT", "1"),
+        ("HIVE_MEMORY_REMINDER_LOST", "1"),
+    ];
+    stops.push(pending_event(&config, "stop-9", &lost, &["stop"]));
+    mode(0o700);
+    for stop in stops {
+        assert!(stop.contains("\"actions\": []"), "{stop}");
+        assert!(stop.contains("\"warnings\": []"), "{stop}");
+        assert!(stop.contains("\"memory_pending\": true"), "{stop}");
+    }
+    assert!(pending_stop(&config, "stop-9", Some("1")).contains(FOLLOW_UP));
+}
 
 #[test]
 fn hook_prompt_submit_carries_unsatisfied_intent_to_the_next_prompt_once() {
@@ -8693,7 +8981,7 @@ fn hook_prompt_submit_carries_unsatisfied_intent_to_the_next_prompt_once() {
     // The intent survived a whole turn without a write: the next prompt carries
     // the reminder, because stop-hook output never reaches some hosts' models.
     let second = pending_prompt(&config, "carry-1", "Now fix the failing test.");
-    assert!(second.contains(CARRIED), "{second}");
+    assert!(second.contains(FOLLOW_UP), "{second}");
     assert!(second.contains("\"memory_pending\": true"), "{second}");
 
     // Once per intent: later prompts do not nag again.
@@ -8762,7 +9050,7 @@ fn hook_prompt_submit_task_notification_carries_intent_but_adds_none() {
         "Please remember this repo prefers cargo-dist releases.",
     );
     let next = pending_prompt(&config, "carry-note", notification);
-    assert!(next.contains(CARRIED), "{next}");
+    assert!(next.contains(FOLLOW_UP), "{next}");
     assert!(next.contains("\"memory_pending\": true"), "{next}");
 }
 
@@ -8774,7 +9062,7 @@ fn hook_prompt_submit_rearms_the_carried_reminder_for_new_intent() {
         "carry-3",
         "Please remember this repo prefers cargo-dist releases.",
     );
-    assert!(pending_prompt(&config, "carry-3", "Fix the build.").contains(CARRIED));
+    assert!(pending_prompt(&config, "carry-3", "Fix the build.").contains(FOLLOW_UP));
 
     // New intent gets its own prompt-time reminder, then its own follow-up.
     let intent = pending_prompt(
@@ -8783,8 +9071,8 @@ fn hook_prompt_submit_rearms_the_carried_reminder_for_new_intent() {
         "For future reference, we pin MSRV 1.89.",
     );
     assert!(intent.contains("\"kind\": \"remind\""), "{intent}");
-    assert!(!intent.contains(CARRIED), "{intent}");
-    assert!(pending_prompt(&config, "carry-3", "Run the tests.").contains(CARRIED));
+    assert!(!intent.contains(FOLLOW_UP), "{intent}");
+    assert!(pending_prompt(&config, "carry-3", "Run the tests.").contains(FOLLOW_UP));
 }
 
 #[test]
@@ -8834,7 +9122,7 @@ fn hook_prompt_submit_clears_intent_written_without_a_tool_complete() {
     assert!(stop.contains("\"memory_pending\": false"), "{stop}");
 
     let next = pending_prompt(&config, "carry-4", "Next task, please.");
-    assert!(!next.contains(CARRIED), "{next}");
+    assert!(!next.contains(FOLLOW_UP), "{next}");
     // Cleared here, so later prompts do not report it as pending.
     assert!(next.contains("\"memory_pending\": false"), "{next}");
 }
@@ -8847,7 +9135,7 @@ fn hook_context_reset_rearms_the_carried_reminder() {
         "carry-5",
         "Please remember this repo prefers cargo-dist releases.",
     );
-    assert!(pending_prompt(&config, "carry-5", "Fix the build.").contains(CARRIED));
+    assert!(pending_prompt(&config, "carry-5", "Fix the build.").contains(FOLLOW_UP));
 
     let mut reset = cargo_bin_cmd!("hm");
     reset
@@ -8862,7 +9150,7 @@ fn hook_context_reset_rearms_the_carried_reminder() {
         .success();
 
     // The host lost the earlier reminder with its context.
-    assert!(pending_prompt(&config, "carry-5", "Continue.").contains(CARRIED));
+    assert!(pending_prompt(&config, "carry-5", "Continue.").contains(FOLLOW_UP));
 }
 
 #[test]
@@ -8877,8 +9165,8 @@ fn hook_prompt_submit_carries_pending_intent_from_an_older_state_file() {
     )
     .expect("write legacy state");
 
-    assert!(pending_prompt(&config, "carry-6", "Next task.").contains(CARRIED));
-    assert!(!pending_prompt(&config, "carry-6", "Another task.").contains(CARRIED));
+    assert!(pending_prompt(&config, "carry-6", "Next task.").contains(FOLLOW_UP));
+    assert!(!pending_prompt(&config, "carry-6", "Another task.").contains(FOLLOW_UP));
 }
 
 #[test]
@@ -8890,7 +9178,7 @@ fn hook_prompt_submit_without_a_session_never_carries_a_reminder() {
         "Please remember this repo prefers cargo-dist releases.",
     );
     let next = pending_prompt(&config, "", "Now fix the failing test.");
-    assert!(!next.contains(CARRIED), "{next}");
+    assert!(!next.contains(FOLLOW_UP), "{next}");
 }
 
 /// Run `hm remember` in a session, leaving a write receipt.
@@ -8944,7 +9232,7 @@ fn hook_receipts_written_before_the_intent_do_not_satisfy_it() {
     let tool = pending_tool_complete(&config, "carry-7");
     assert!(tool.contains("\"memory_pending\": true"), "{tool}");
     let next = pending_prompt(&config, "carry-7", "Now fix the failing test.");
-    assert!(next.contains(CARRIED), "{next}");
+    assert!(next.contains(FOLLOW_UP), "{next}");
 
     // A write after the intent satisfies it.
     pending_remember(&config, "carry-7", "This repo prefers cargo-dist releases.");
