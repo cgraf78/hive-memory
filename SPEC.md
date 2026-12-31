@@ -1631,12 +1631,13 @@ Behavior:
   earlier prompt, a receipt past the base means the write happened without a
   successful tool-complete (its tool exited nonzero, or the host has no tool
   hook), so it clears `memory-pending`. Otherwise that turn ended without the
-  write, and it returns one follow-up `remind` action per pending intent
-  (tracked in session state under the session lock). On this follow-up path,
+  write, and it returns the intent's one follow-up `remind` action, unless
+  `stop` already gave it (tracked in session state under the session lock). On
+  this follow-up path,
   unreadable receipts or a busy session lock only skip the follow-up with a
   warning and never fail the prompt; the intent is still reported as pending.
   (Unreadable hook state still fails prompt-submit earlier, as before.) A
-  `context-reset` re-arms the follow-up because the host lost the earlier
+  `context-reset` re-arms the follow-up, once per intent, because the host lost the earlier
   reminder. It returns `inject_context` and/or `remind` actions as needed.
 
 - `tool-complete`: after a successful tool event, reads session write receipts,
@@ -1647,10 +1648,30 @@ Behavior:
   every represented store was refreshed. Tool completion does not emit context
   or change the session's project selection.
 
-- `stop`: if `memory-pending` remains and no receipt appended after the
-  intent shows the write happened, returns a reminder action. Several hosts
-  never show stop-hook output to the model, so this reminder is best effort and
-  the reliable follow-up is the next `prompt-submit`. It may run
+- `stop`: an intent gets one follow-up, where the agent sees it first: here or
+  at the next `prompt-submit`. Only the adapter knows what its host does with a
+  stop hook's text, and says so in `HIVE_MEMORY_STOP_REACHES_AGENT`. If
+  `memory-pending` remains and no receipt appended after the intent shows the
+  write happened:
+  - `1` (the host shows it and the agent goes on): returns the follow-up
+    `remind` action. The next prompt then has none.
+  - `0` (dropped, or only shown together with the next prompt): returns nothing
+    and leaves the follow-up to the next prompt.
+  - With `1` or `0`, once the follow-up was given, the agent has seen it and
+    ended its turn without a write. That is its decision, so `stop` clears
+    `memory-pending`, and no later `context-reset` brings the reminder back.
+    A `context-reset` before that makes a follow-up that was given due again,
+    once per intent.
+  - Not set, or anything else (an older adapter, or a stop that is not the
+    session's own): returns nothing and clears nothing.
+
+  `HIVE_MEMORY_REMINDER_LOST=1`, here or at `prompt-submit`, says that the last
+  answer may not have reached the agent, for example because the hook was
+  stopped. A follow-up that was given then counts as not given.
+
+  If the session state cannot be written, it returns nothing and says so on
+  stderr: a reminder that is not recorded would come back at every stop. It may
+  run
   `hm refresh --force` equivalent maintenance when configured, but it MUST NOT
   write canonical memory automatically. When `[classifier].mode` allows it, it
   starts a detached classifier unless the last run is fresher than
@@ -2080,11 +2101,17 @@ Required hook behaviors:
   events. `hm` owns immediate receipt acknowledgement, clearing
   `memory-pending`, and detached receipt-aware index refresh. PostToolUse does
   not inject context or wait for canonical storage.
-- **Stop**: call `hm hook stop`. If it returns a reminder action, show it when
-  the host lets stop output reach the model; adapters that cannot may drop it,
-  because the next `prompt-submit` carries a follow-up. An adapter that defers
-  stop output into the next prompt may show both. Stop hooks MUST NOT write new
-  memories automatically.
+- **Stop**: call `hm hook stop` with `HIVE_MEMORY_STOP_REACHES_AGENT=1` when the
+  host shows stop output to the model at once, and `0` when it drops the output
+  or defers it into the next prompt. Leave it unset when the stop is not the
+  session's own, such as a subagent's; the intent then stays open. Show a
+  returned reminder action. Stop hooks MUST NOT write new memories
+  automatically.
+- **Lost answers**: `hm` counts a follow-up as given when it answers. When an
+  answer to `prompt-submit` or `stop` did not get out, or `hm` failed, pass
+  `HIVE_MEMORY_REMINDER_LOST=1` with the next of these events, and again until
+  an answer has a `remind` action or says `"memory_pending": false`. Before
+  that, `hm` may not have been able to record the loss.
 
 Hooks MAY call lower-level `hm context --if-changed` or `hm refresh --quiet` for
 manual debugging or one-off integrations, but v1 dotfiles hooks should prefer
@@ -2646,12 +2673,18 @@ Test categories per module:
   actually refreshed; foreground tool-complete never waits on canonical I/O.
 - `hm hook tool-complete --status nonzero` does not run refresh and does not
   clear memory-pending.
-- `hm hook stop --json` returns a reminder action when memory-pending remains
-  and never writes canonical memory.
+- `hm hook stop --json` with `HIVE_MEMORY_STOP_REACHES_AGENT=1` returns one
+  reminder action per intent, also after a `context-reset` that came before it.
+  The next stop clears the intent, and nothing brings the reminder back. With
+  `0` it leaves the reminder to the next prompt, and the stop after that clears
+  the intent. Without the variable it returns and clears nothing.
+- `HIVE_MEMORY_REMINDER_LOST=1` makes `stop` and `prompt-submit` give a follow-up
+  again. `hm hook stop` never writes canonical memory.
 - `hm hook prompt-submit` without new intent returns one follow-up reminder per
   pending intent that survived a turn, clears the intent instead when a receipt
   appended after it shows the write happened, skips with a warning when
-  receipts are unreadable, and re-arms it after `context-reset` or new intent.
+  receipts are unreadable, and re-arms it once after `context-reset`, and with new
+  intent.
 - `hm hook stop --json` does not remind when a receipt appended after the
   intent shows the write happened.
 - `HIVE_MEMORY_HOOK_ACTIVE=1` is scoped to hook-launched low-level `hm`
@@ -2681,7 +2714,8 @@ Test categories per module:
   is already present from a parent hook process.
 - `hm hook tool-complete` / `hm refresh` coalesce overlapping refreshes for the
   same session instead of queueing duplicate flush/index work.
-- `hm hook stop` emits a reminder when `memory-pending` remains.
+- `hm hook stop` and the next prompt together give one follow-up per intent, and
+  another only after a reported loss or, once, after a `context-reset`.
 - Stop does not write memories automatically.
 - Hook failures warn and continue unless a privacy/store-identity refusal occurs.
 

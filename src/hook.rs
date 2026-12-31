@@ -22,6 +22,15 @@ use time::OffsetDateTime;
 /// through an agent session it started.
 pub const HOOK_ACTIVE_ENV: &str = "HIVE_MEMORY_HOOK_ACTIVE";
 
+/// Environment variable in which a hook adapter tells `hm hook stop` whether
+/// the agent sees a reminder that it returns, see [`StopReach`].
+pub const STOP_REACHES_AGENT_ENV: &str = "HIVE_MEMORY_STOP_REACHES_AGENT";
+
+/// Environment variable in which a hook adapter says, with `1`, that the last
+/// answer of `hm` may not have reached the agent. A follow-up that was claimed
+/// then counts as not given.
+pub const REMINDER_LOST_ENV: &str = "HIVE_MEMORY_REMINDER_LOST";
+
 /// Maximum normalized topic size in session coordination state, in UTF-8 bytes.
 pub const RECALL_TOPIC_MAX_BYTES: usize = 256;
 
@@ -44,14 +53,19 @@ pub struct HookState {
     /// Short human-readable reason for the pending reminder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_reason: Option<String>,
-    /// Whether the follow-up reminder for the current pending intent was sent.
+    /// Whether the one follow-up reminder for the current intent was given.
     ///
-    /// Intent still pending at a later prompt means the earlier turn ended
-    /// without the write. That turn's stop reminder cannot be relied on, since
-    /// several hosts never show stop-hook output to the model, so the next
-    /// prompt carries it instead, once per pending intent.
+    /// The agent sees it where its host shows it first: when the turn ends
+    /// ([`StopReach::Agent`]), or at the next prompt. The turn that got it
+    /// settles the intent, see [`stop_pending_intent`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub carried_reminder_sent: bool,
+    /// Whether a context reset has already made the follow-up due again.
+    ///
+    /// The agent may have lost it with its context, but a long turn can be
+    /// compacted many times, so this happens once per intent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_up_rearmed: bool,
     /// Write receipt count when the current pending intent was recorded.
     ///
     /// Only a receipt appended after this point proves the intent was
@@ -167,6 +181,25 @@ impl HookState {
     /// receipt in the session as new.
     pub fn written_since_intent(&self, receipt_count: usize) -> bool {
         receipt_count > self.pending_receipt_base.unwrap_or(self.refreshed_receipts)
+    }
+
+    /// Forget the current intent, satisfied or dismissed.
+    fn clear_intent(&mut self) {
+        self.memory_pending = false;
+        self.pending_reason = None;
+        self.carried_reminder_sent = false;
+        self.follow_up_rearmed = false;
+    }
+
+    /// Whether [`stop_pending_intent`] has something to record, so that a stop
+    /// without it takes no lock and writes nothing.
+    pub fn stop_concerns_intent(&self, reach: StopReach) -> bool {
+        self.memory_pending
+            && match reach {
+                StopReach::Agent => true,
+                StopReach::Nobody => self.carried_reminder_sent,
+                StopReach::Unknown => false,
+            }
     }
 }
 
@@ -671,6 +704,7 @@ pub fn mark_memory_pending(
             // New intent starts a new episode: its own prompt already carries
             // the intent reminder, and it earns one follow-up of its own.
             state.carried_reminder_sent = false;
+            state.follow_up_rearmed = false;
             state.updated_at = Some(rfc3339(OffsetDateTime::now_utc()));
         },
         options,
@@ -680,11 +714,13 @@ pub fn mark_memory_pending(
 /// Claim the one follow-up reminder for intent that outlived its turn.
 ///
 /// Returns true at most once per pending intent, and only while it is still
-/// pending. The check and the claim happen under the session lock, so parallel
-/// hooks sharing a session (subagents) cannot both deliver it.
+/// pending, unless `lost` says that the reminder may not have arrived. The check
+/// and the claim happen under the session lock, so parallel hooks sharing a
+/// session (subagents) cannot both deliver it.
 pub fn take_carried_reminder(
     state_dir: &Path,
     session_id: &str,
+    lost: bool,
     options: &write::AtomicWriteOptions,
 ) -> Result<bool, HookStateError> {
     let mut claimed = false;
@@ -692,7 +728,7 @@ pub fn take_carried_reminder(
         state_dir,
         session_id,
         |state| {
-            if state.memory_pending && !state.carried_reminder_sent {
+            if state.memory_pending && (lost || !state.carried_reminder_sent) {
                 state.carried_reminder_sent = true;
                 state.updated_at = Some(rfc3339(OffsetDateTime::now_utc()));
                 claimed = true;
@@ -701,6 +737,83 @@ pub fn take_carried_reminder(
         options,
     )?;
     Ok(claimed)
+}
+
+/// What the agent sees of a reminder that the stop hook returns.
+///
+/// Only the hook adapter knows it, so it says so in [`STOP_REACHES_AGENT_ENV`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReach {
+    /// The host shows it to the agent, which then goes on working.
+    Agent,
+    /// It never reaches the agent, or only together with the next prompt.
+    Nobody,
+    /// The adapter does not say, or this stop is not the session's own.
+    Unknown,
+}
+
+impl StopReach {
+    /// Read the adapter's value; anything but `1` and `0` counts as unknown.
+    pub fn from_env_value(value: Option<&str>) -> Self {
+        match value {
+            Some("1") => Self::Agent,
+            Some("0") => Self::Nobody,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// What a stop hook has to do about pending intent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StopIntent {
+    /// Whether intent is still pending after this stop.
+    pub pending: bool,
+    /// Whether this stop delivers the follow-up reminder.
+    pub remind: bool,
+}
+
+/// Decide at the end of a turn about intent that no write has satisfied.
+///
+/// Intent gets one follow-up. An agent that ends its turn after it has decided
+/// that nothing is worth writing, so the intent is settled, and not even a later
+/// context reset brings the reminder back. `lost` says that the follow-up may
+/// not have arrived ([`REMINDER_LOST_ENV`]), so it is due again.
+///
+/// Decision and claim happen under the session lock, so a wish that a prompt
+/// records meanwhile is not cleared with the old one. The caller has checked
+/// that no receipt satisfies the intent.
+pub fn stop_pending_intent(
+    state_dir: &Path,
+    session_id: &str,
+    reach: StopReach,
+    lost: bool,
+    options: &write::AtomicWriteOptions,
+) -> Result<StopIntent, HookStateError> {
+    let mut remind = false;
+    let state = with_state_lock(
+        state_dir,
+        session_id,
+        |state| {
+            if !state.stop_concerns_intent(reach) {
+                return;
+            }
+            if lost {
+                state.carried_reminder_sent = false;
+            }
+            if state.carried_reminder_sent {
+                state.clear_intent();
+            } else if reach == StopReach::Agent {
+                state.carried_reminder_sent = true;
+                remind = true;
+            }
+            state.updated_at = Some(rfc3339(OffsetDateTime::now_utc()));
+        },
+        options,
+    )?;
+    Ok(StopIntent {
+        pending: state.memory_pending,
+        remind,
+    })
 }
 
 /// Clear durable-memory intent if a write receipt arrived after it.
@@ -722,9 +835,7 @@ pub fn mark_memory_satisfied(
         session_id,
         |state| {
             if state.memory_pending && state.written_since_intent(receipt_count) {
-                state.memory_pending = false;
-                state.pending_reason = None;
-                state.carried_reminder_sent = false;
+                state.clear_intent();
                 state.updated_at = Some(rfc3339(OffsetDateTime::now_utc()));
             }
         },
@@ -854,7 +965,10 @@ pub fn reset_context_epoch(
             state.context_epoch_started_at = Some(now.clone());
             // The host forgot the earlier reminder along with the rest of its
             // context, so intent that is still pending earns one more follow-up.
-            state.carried_reminder_sent = false;
+            if state.carried_reminder_sent && !state.follow_up_rearmed {
+                state.carried_reminder_sent = false;
+                state.follow_up_rearmed = true;
+            }
             state.updated_at = Some(now);
         },
         options,

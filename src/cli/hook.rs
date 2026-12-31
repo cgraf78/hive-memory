@@ -833,7 +833,7 @@ fn run_prompt_submit(args: HookPromptSubmitArgs, context: CliContext) -> Result<
         let carried = carry_pending_intent(&config, session_id, &mut warnings);
         memory_pending = carried.pending;
         if carried.remind {
-            actions.push(HookAction::new("remind", carried_memory_reminder()));
+            actions.push(HookAction::new("remind", follow_up_reminder()));
         }
     }
 
@@ -963,10 +963,11 @@ fn run_tool_complete(args: HookToolCompleteArgs, context: CliContext) -> Result<
     Ok(())
 }
 
-/// Remind at session end if explicit memory intent has not been satisfied.
+/// Give or settle the one follow-up for memory intent when a turn ends.
 ///
-/// Several hosts never show stop-hook output to the model, so this reminder is
-/// best effort; `run_prompt_submit` delivers the reliable follow-up at the next
+/// Some hosts show the agent a stop hook's text and let it go on, others drop
+/// it. The adapter says which (`StopReach`), so that a reminder counts only
+/// where the agent sees it; elsewhere `run_prompt_submit` gives it at the next
 /// prompt.
 fn run_stop(args: HookStopArgs, context: CliContext) -> Result<()> {
     let config = load_config(context.config_path.as_deref())?;
@@ -978,14 +979,33 @@ fn run_stop(args: HookStopArgs, context: CliContext) -> Result<()> {
         let state = memory_hook::load_state(&config.state_dir, &session_id)?;
         // A receipt past the intent's base means the write happened without a
         // successful tool-complete; the next prompt clears it, so don't call
-        // it pending here. Stop stays read-only. Unreadable receipts keep the
-        // reminder.
+        // it pending here. Unreadable receipts keep the reminder.
         let written = state.memory_pending
             && memory_hook::load_write_receipts(&config.state_dir, &session_id)
                 .is_ok_and(|receipts| state.written_since_intent(receipts.len()));
         memory_pending = state.memory_pending && !written;
-        if memory_pending {
-            actions.push(HookAction::new("remind", stop_memory_reminder()));
+        let reach = std::env::var(memory_hook::STOP_REACHES_AGENT_ENV).ok();
+        let reach = memory_hook::StopReach::from_env_value(reach.as_deref());
+        if memory_pending && state.stop_concerns_intent(reach) {
+            match memory_hook::stop_pending_intent(
+                &config.state_dir,
+                &session_id,
+                reach,
+                reminder_was_lost(),
+                &hook_options(&config),
+            ) {
+                Ok(intent) => {
+                    memory_pending = intent.pending;
+                    if intent.remind {
+                        actions.push(HookAction::new("remind", follow_up_reminder()));
+                    }
+                }
+                // Only on stderr, and no reminder: it could not be recorded, so
+                // it would come back at every stop, and so would a warning in
+                // the response, because some hosts go on working for any text.
+                // The intent stays pending for the next prompt.
+                Err(err) => eprintln!("hm: follow-up reminder skipped: {err}"),
+            }
         }
     }
 
@@ -2496,11 +2516,11 @@ struct CarriedIntent {
 
 /// Resolve intent from an earlier prompt that survived a whole turn.
 ///
-/// The turn's stop reminder cannot be relied on, since several hosts never
-/// show stop-hook output to the model, so the next prompt carries a follow-up
-/// once per intent. A write receipt appended after the intent means the write
-/// happened even though no tool-complete cleared it (its tool exited nonzero,
-/// or the host has no tool hook), so the intent is cleared instead.
+/// Not every host shows the agent a reminder when the turn ends, so the next
+/// prompt carries the follow-up unless the agent already got it. A write receipt
+/// appended after the intent means the write happened even though no
+/// tool-complete cleared it (its tool exited nonzero, or the host has no tool
+/// hook), so the intent is cleared instead.
 ///
 /// Failures only skip this bookkeeping with a warning, never the prompt and
 /// the context already prepared for it. Once the state read shows the intent
@@ -2557,10 +2577,16 @@ fn carry_pending_intent(
             }
         };
     }
-    if state.carried_reminder_sent {
+    let lost = reminder_was_lost();
+    if state.carried_reminder_sent && !lost {
         return still_pending;
     }
-    match memory_hook::take_carried_reminder(&config.state_dir, session_id, &hook_options(config)) {
+    match memory_hook::take_carried_reminder(
+        &config.state_dir,
+        session_id,
+        lost,
+        &hook_options(config),
+    ) {
         Ok(remind) => CarriedIntent {
             pending: true,
             remind,
@@ -2572,12 +2598,17 @@ fn carry_pending_intent(
     }
 }
 
-fn carried_memory_reminder() -> &'static str {
-    "Hive Memory: durable memory intent from an earlier prompt is still pending. If it is still useful, write it with `hm remember`; otherwise continue without writing."
+/// Whether the adapter says that the last reminder may not have arrived.
+fn reminder_was_lost() -> bool {
+    std::env::var(memory_hook::REMINDER_LOST_ENV).is_ok_and(|value| value == "1")
 }
 
-fn stop_memory_reminder() -> &'static str {
-    "Hive Memory: durable memory intent is still pending. Before ending, write any lasting preference, decision, or project fact with `hm remember`."
+/// The one follow-up, at the end of a turn or at the next prompt.
+///
+/// It names what the phrases of `prompt_has_memory_intent` stand for (a request,
+/// a fact for later, a standing rule), and what they often mean instead.
+fn follow_up_reminder() -> &'static str {
+    "Hive Memory: an earlier prompt may have asked for something to be remembered, and no memory write was recorded since. If somebody asked you to remember something, told you a fact for later, or set a rule that holds in later sessions too, write it with `hm remember`. Otherwise write nothing: task status and orders for the current task do not belong there."
 }
 
 #[cfg(test)]

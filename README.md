@@ -216,7 +216,7 @@ passes the event shape; `hm` returns the context or action to apply.
 hm hook session-start --project ~/git/acme-api
 hm hook prompt-submit --project ~/git/acme-api --text "remember to use the v2 client"
 hm hook tool-complete --status 0
-hm hook stop
+HIVE_MEMORY_STOP_REACHES_AGENT=1 hm hook stop
 ```
 
 - **`session-start`** assembles startup memory context for the session (fit to
@@ -229,8 +229,12 @@ hm hook stop
   index warm off the hot path and refreshes context using the project id from
   the session's write receipt — never the process CWD — so home-launched,
   multi-project sessions don't mistake `$HOME` for the active project.
-- **`stop`** reminds the agent at session end if a memory request was never
-  satisfied.
+- **`stop`** reminds the agent once, at the end of a turn, if a memory request
+  was not satisfied. Set `HIVE_MEMORY_STOP_REACHES_AGENT` to `1` only if your
+  host shows the agent a stop hook's text. With `0`, or without it, the next
+  `prompt-submit` reminds instead. If an answer did not get out, pass
+  `HIVE_MEMORY_REMINDER_LOST=1` with these two events until one answers with a
+  reminder or with `"memory_pending": false`.
 - **`context-reset`** tells `hm` the host lost earlier context (compaction,
   clear, resume).
 
