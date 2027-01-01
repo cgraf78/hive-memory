@@ -2,7 +2,7 @@ use fs4::FileExt;
 use hive_memory::{hook as memory_hook, outbox, store};
 use predicates::prelude::*;
 use std::fs::{self, OpenOptions};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 mod common;
@@ -5672,6 +5672,9 @@ fn malformed_receipt_row_stays_pending_while_good_siblings_remain_available() {
         .assert()
         .success();
 
+    // While another process writes the index, the writer leaves its memory to
+    // the next refresh.
+    let index_writer = hold_index_lock(&dir.join("cache"), &personal);
     let output = cargo_bin_cmd!("hm")
         .env("HIVE_MEMORY_SESSION_ID", session)
         .args([
@@ -5684,6 +5687,7 @@ fn malformed_receipt_row_stays_pending_while_good_siblings_remain_available() {
         ])
         .output()
         .expect("write receipt memory");
+    drop(index_writer);
     assert!(output.status.success());
     let written: serde_json::Value = serde_json::from_slice(&output.stdout).expect("remember json");
     fs::write(
@@ -12449,6 +12453,9 @@ fn search_falls_back_to_lexical_when_populated_tantivy_is_stale_and_lock_held() 
         ])
         .assert()
         .success();
+    // While another process writes the index, the writer leaves both indexes
+    // alone.
+    let index_writer = hold_index_lock(&cache, &personal);
     cargo_bin_cmd!("hm")
         .args([
             "--config",
@@ -12459,6 +12466,7 @@ fn search_falls_back_to_lexical_when_populated_tantivy_is_stale_and_lock_held() 
         ])
         .assert()
         .success();
+    drop(index_writer);
     hive_memory::index::rebuild_index(hive_memory::index::RebuildIndexInput {
         store_name: "personal",
         store_root: &personal,
@@ -12504,4 +12512,704 @@ fn search_falls_back_to_lexical_when_populated_tantivy_is_stale_and_lock_held() 
         stderr.contains("full-text search backend unavailable"),
         "stale full-text fallback must be visible: {stderr}"
     );
+}
+
+/// Hold the lock that whoever writes the index of store `personal` takes.
+fn hold_index_lock(cache: &Path, root: &Path) -> hive_memory::index::RebuildLock {
+    hive_memory::index::try_rebuild_lock(cache, "personal", root)
+        .expect("index lock")
+        .expect("nobody else holds the index lock")
+}
+
+/// One store with the full-text backend and an index, as an agent's machine has it.
+struct IndexedStore {
+    dir: PathBuf,
+}
+
+impl IndexedStore {
+    fn new(name: &str) -> Self {
+        let store = Self {
+            dir: temp_dir(name),
+        };
+        fs::write(
+            store.config(),
+            format!(
+                r#"
+                schema_version = 1
+                default_store = "personal"
+                cache_dir = "{}"
+                state_dir = "{}"
+                data_dir = "{}"
+
+                [defaults]
+                search_backend = "tantivy"
+
+                [stores.personal]
+                root = "{}"
+                "#,
+                store.cache().display(),
+                store.dir.join("state").display(),
+                store.dir.join("data").display(),
+                store.root().display(),
+            ),
+        )
+        .expect("write config");
+        init_store(&store.root(), "personal");
+        store
+    }
+
+    fn config(&self) -> PathBuf {
+        self.dir.join("config.toml")
+    }
+
+    fn cache(&self) -> PathBuf {
+        self.dir.join("cache")
+    }
+
+    fn root(&self) -> PathBuf {
+        self.dir.join("personal")
+    }
+
+    fn hm(&self, args: &[&str]) -> assert_cmd::Command {
+        let mut command = cargo_bin_cmd!("hm");
+        command
+            .arg("--config")
+            .arg(self.config())
+            .args(["--store", "personal"])
+            .args(args);
+        command
+    }
+
+    fn remember(&self, text: &str) -> serde_json::Value {
+        let output = self
+            .hm(&["remember", "--text", text, "--json"])
+            .output()
+            .expect("remember");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+        serde_json::from_slice(&output.stdout).expect("remember json")
+    }
+
+    /// State file of the background refresh with this ending.
+    fn refresh_file(&self, ending: &str) -> PathBuf {
+        self.dir.join("state/background-refresh").join(format!(
+            "{}.{ending}",
+            hive_memory::index::store_cache_key("personal", &self.root())
+        ))
+    }
+
+    /// The `index-refresh` check of `hm doctor --quick`.
+    fn refresh_check(&self) -> serde_json::Value {
+        let output = self
+            .hm(&["doctor", "--quick", "--json"])
+            .output()
+            .expect("doctor");
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("doctor json");
+        report["checks"]
+            .as_array()
+            .expect("checks")
+            .iter()
+            .find(|check| check["id"] == "index-refresh.personal")
+            .expect("index-refresh check")
+            .clone()
+    }
+}
+
+/// Put a file at `path` that blocks whoever opens it, like a file on a mount
+/// that stopped answering.
+fn make_hanging_file(path: &Path) {
+    fs::create_dir_all(path.parent().expect("parent")).expect("create folder");
+    let _ = fs::remove_file(path);
+    let status = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success());
+}
+
+fn add_hanging_note(root: &Path) {
+    make_hanging_file(&root.join("inbox/notes/2000/01/01/hangs.md"));
+}
+
+#[test]
+fn remembered_memory_is_in_both_indexes_at_once() {
+    let store = IndexedStore::new("remember-indexes");
+    store.remember("The copper baseline is the first memory.");
+    store.hm(&["refresh", "--quiet"]).assert().success();
+
+    for kind in ["remember", "note"] {
+        let output = store
+            .hm(&[
+                kind,
+                "--text",
+                &format!("The zirconium {kind} is new."),
+                "--json",
+            ])
+            .output()
+            .expect("write memory");
+        assert!(output.status.success());
+        let written: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("memory json");
+        let root = store.root();
+        let cache = store.cache();
+        let report = hive_memory::index::load_cached_index(&hive_memory::index::LoadIndexInput {
+            store_name: "personal",
+            store_root: &root,
+            cache_dir: &cache,
+            options: hive_memory::write::AtomicWriteOptions::default(),
+            path_case: hive_memory::path::PathCase::Sensitive,
+        })
+        .expect("read index")
+        .expect("valid index");
+        assert!(
+            report.entries.iter().any(|entry| entry.id == written["id"]),
+            "{kind}: not in the index"
+        );
+        // Prompt recall uses the full-text index only when it matches the rows.
+        let full_text = hive_memory::retrieval::SearchIndex::open_existing_in_dir(
+            &cache.join("search/personal"),
+        )
+        .expect("open full-text index")
+        .expect("full-text index");
+        assert!(
+            full_text.is_fresh(&hive_memory::search::entries_fingerprint(&report.entries)),
+            "{kind}: full-text index is behind"
+        );
+    }
+}
+
+#[test]
+fn memories_written_at_the_same_time_leave_both_indexes_equal() {
+    let store = IndexedStore::new("remember-parallel");
+    store.remember("The copper baseline is the first memory.");
+    store.hm(&["refresh", "--quiet"]).assert().success();
+    for round in 0..3 {
+        std::thread::scope(|scope| {
+            for writer in 0..6 {
+                let text = format!("Memory of writer {writer} in round {round}.");
+                let mut command = store.hm(&["remember", "--text", &text]);
+                scope.spawn(move || command.assert().success());
+            }
+        });
+        let root = store.root();
+        let cache = store.cache();
+        let report = hive_memory::index::load_cached_index(&hive_memory::index::LoadIndexInput {
+            store_name: "personal",
+            store_root: &root,
+            cache_dir: &cache,
+            options: hive_memory::write::AtomicWriteOptions::default(),
+            path_case: hive_memory::path::PathCase::Sensitive,
+        })
+        .expect("read index")
+        .expect("valid index");
+        let full_text = hive_memory::retrieval::SearchIndex::open_existing_in_dir(
+            &cache.join("search/personal"),
+        )
+        .expect("open full-text index")
+        .expect("full-text index");
+        assert!(
+            full_text.is_fresh(&hive_memory::search::entries_fingerprint(&report.entries)),
+            "round {round}: full-text index is behind"
+        );
+    }
+}
+
+/// Make the files of a memory unusable without a trace in size or time, so that
+/// whoever reads them again has to complain.
+fn spoil(written: &serde_json::Value) {
+    for path in ["note_path", "event_path"] {
+        let path = Path::new(written[path].as_str().expect("path"));
+        let metadata = fs::metadata(path).expect("metadata");
+        let size = usize::try_from(metadata.len()).expect("small file");
+        fs::write(path, vec![b'#'; size]).expect("spoil file");
+        OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(metadata.modified().expect("time")))
+            .expect("keep time");
+    }
+}
+
+#[test]
+fn only_an_explicit_refresh_reads_unchanged_memories() {
+    let store = IndexedStore::new("refresh-reads-changes");
+    let old = store.remember("The copper baseline is the first memory.");
+    store.hm(&["refresh", "--quiet"]).assert().success();
+    spoil(&old);
+    // Once for the periodic refresh of a hook, once for that after a write.
+    for session in [None, Some("session-with-a-receipt")] {
+        // Another machine's memory: this index does not know it yet.
+        let index_writer = hold_index_lock(&store.cache(), &store.root());
+        let mut write = store.hm(&["remember", "--text", "Another memory."]);
+        let mut refresh = store.hm(&["refresh", "--background", "--json"]);
+        for command in [&mut write, &mut refresh] {
+            command.env("HIVE_MEMORY_HOOK_ACTIVE", "1");
+            if let Some(session) = session {
+                command.env("HIVE_MEMORY_SESSION_ID", session);
+            }
+        }
+        write.assert().success();
+        drop(index_writer);
+        refresh
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("\"refreshed\": true"))
+            .stderr("");
+    }
+    store
+        .hm(&["refresh", "--quiet"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("warning"));
+}
+
+#[test]
+fn background_refresh_upgrades_the_index_of_an_older_hm() {
+    let store = IndexedStore::new("refresh-upgrades-index");
+    store.remember("The copper baseline is the first memory.");
+    store.hm(&["refresh", "--quiet"]).assert().success();
+    let path = hive_memory::index::scoped_index_path(&store.cache(), "personal", &store.root());
+    let contents = fs::read_to_string(&path).expect("read index");
+    let (header, rows) = contents.split_once('\n').expect("header line");
+    let mut header: serde_json::Value = serde_json::from_str(header).expect("header json");
+    let fields = header.as_object_mut().expect("header object");
+    assert!(fields.remove("row_version").is_some());
+    assert!(fields.remove("row_identities").is_some());
+    fs::write(&path, format!("{header}\n{rows}")).expect("write old index");
+
+    store
+        .hm(&["refresh", "--background", "--quiet"])
+        .assert()
+        .success();
+
+    let upgraded = fs::read_to_string(&path).expect("read index");
+    assert!(upgraded.contains("\"row_identities\":["));
+}
+
+#[test]
+fn remember_succeeds_silently_where_the_cache_cannot_be_written() {
+    let store = IndexedStore::new("remember-no-cache");
+    store.remember("The copper baseline is the first memory.");
+    store.hm(&["refresh", "--quiet"]).assert().success();
+    // A file where the lock folder belongs, which not even root can write into.
+    fs::remove_dir_all(store.cache().join("locks")).expect("remove locks");
+    fs::write(store.cache().join("locks"), "").expect("block locks");
+    let written = store.remember("The zirconium memory is saved all the same.");
+    assert!(Path::new(written["note_path"].as_str().expect("path")).is_file());
+}
+
+// Linux only: it needs pipes that keep their time although they were written to.
+#[cfg(target_os = "linux")]
+#[test]
+fn search_stops_reading_a_slow_store_and_says_what_is_missing() {
+    let store = IndexedStore::new("search-slow-store");
+    store.remember("The copper baseline is the first memory.");
+    store.hm(&["refresh", "--quiet"]).assert().success();
+    let sample = store.remember("The zirconium sample.");
+    let contents =
+        fs::read_to_string(sample["note_path"].as_str().expect("path")).expect("read note");
+    let day = store.root().join("inbox/notes/2000/01/01");
+    fs::create_dir_all(&day).expect("day folder");
+    // Notes are read from the last name to the first. One is new and read at
+    // once, so that the search has gained something when its time is over.
+    for name in ["0-foreign.md", "9-foreign.md"] {
+        fs::write(day.join(name), &contents).expect("foreign note");
+    }
+    for number in 1..=8 {
+        // Together these take longer than a search reads.
+        let path = day.join(format!("{number}-slow.md"));
+        make_hanging_file(&path);
+        let contents = contents.replace("The zirconium sample.", &format!("Slow {number}."));
+        let config = store.config();
+        std::thread::spawn(move || {
+            let mut pipe = OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("a reader opens the pipe");
+            // The search has read it. The refresh it starts ends here, instead
+            // of waiting for pipes that nobody answers any more.
+            fs::write(config, "not a configuration").expect("spoil configuration");
+            std::thread::sleep(Duration::from_millis(500));
+            let unchanged = pipe.metadata().and_then(|pipe| pipe.modified());
+            std::io::Write::write_all(&mut pipe, contents.as_bytes()).expect("answer reader");
+            pipe.set_modified(unchanged.expect("time"))
+                .expect("keep time");
+        });
+    }
+    store
+        .hm(&["search", "copper baseline"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "The copper baseline is the first memory.",
+        ))
+        .stderr(predicate::str::contains("not read yet"))
+        .stderr(predicate::str::contains("did not answer").not());
+    assert!(
+        store.refresh_file("last-attempt").exists(),
+        "the search starts a refresh for the rest"
+    );
+}
+
+#[test]
+fn refresh_that_a_search_starts_waits_for_the_index() {
+    let store = IndexedStore::new("search-refresh-waits");
+    let sample = store.remember("The zirconium sample.");
+    store.hm(&["refresh", "--quiet"]).assert().success();
+    let index = hive_memory::index::scoped_index_path(&store.cache(), "personal", &store.root());
+    let contents =
+        fs::read_to_string(sample["note_path"].as_str().expect("path")).expect("read note");
+    let manifest = store.root().join("manifest.toml");
+    let answer = fs::read(&manifest).expect("read manifest");
+    make_hanging_file(&manifest);
+    let index_writer = hold_index_lock(&store.cache(), &store.root());
+    store
+        .hm(&["search", "zirconium"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("did not answer"));
+    // The store is back, with another machine's memory.
+    fs::remove_file(&manifest).expect("remove pipe");
+    fs::write(&manifest, answer).expect("restore manifest");
+    let day = store.root().join("inbox/notes/2000/01/01");
+    fs::create_dir_all(&day).expect("day folder");
+    fs::write(
+        day.join("foreign.md"),
+        contents.replace("zirconium", "palladium"),
+    )
+    .expect("foreign note");
+    // Long enough for a refresh that does not wait to give up.
+    std::thread::sleep(Duration::from_secs(1));
+    drop(index_writer);
+
+    let started = std::time::Instant::now();
+    while !fs::read_to_string(&index)
+        .expect("read index")
+        .contains("palladium")
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the refresh did not bring the new memory: {}",
+            store.refresh_check()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn remember_without_an_index_leaves_it_to_the_first_reader() {
+    let store = IndexedStore::new("remember-no-index");
+    store.remember("The first memory of a new machine.");
+    assert!(!store.cache().join("indexes").exists());
+    store
+        .hm(&["search", "first memory"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "The first memory of a new machine.",
+        ));
+}
+
+#[test]
+fn search_answers_from_the_old_index_while_the_store_hangs() {
+    for hanging in ["manifest.toml", "inbox/notes/2000/01/01/hangs.md"] {
+        let store = IndexedStore::new("search-hanging-store");
+        store.remember("The copper baseline is the first memory.");
+        let rule = store.root().join("rules/shared.md");
+        fs::create_dir_all(rule.parent().expect("rules")).expect("rules folder");
+        fs::write(&rule, "The copper rule is shared.\n").expect("curated file");
+        store.hm(&["refresh", "--quiet"]).assert().success();
+        let found = |output: &std::process::Output| {
+            let hits: Vec<serde_json::Value> =
+                serde_json::from_slice(&output.stdout).expect("search json");
+            // As a set: the order may differ a little without the store.
+            hits.iter()
+                .map(|hit| {
+                    (
+                        hit["id"].as_str().expect("id").to_owned(),
+                        hit["store_id"].as_str().expect("store id").to_owned(),
+                    )
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let search = ["search", "copper", "--json"];
+        let before = store.hm(&search).output().expect("search");
+        assert_eq!(found(&before).len(), 2);
+
+        make_hanging_file(&store.root().join(hanging));
+        // Nothing of the store may be touched, not even what was read before.
+        make_hanging_file(&rule);
+        make_hanging_file(&store.root().join("entities.toml"));
+        // Another machine's memory makes the index stale.
+        let foreign = store.root().join("inbox/notes/2000/01/01/foreign.md");
+        fs::create_dir_all(foreign.parent().expect("day")).expect("day folder");
+        fs::write(foreign, "not read in this test").expect("foreign note");
+        let hanging_refresh = hanging != "manifest.toml";
+        if hanging_refresh {
+            // A recent attempt keeps the search from starting a refresh.
+            fs::write(store.refresh_file("last-attempt"), "").expect("recent attempt");
+        }
+
+        let started = std::time::Instant::now();
+        let during = store.hm(&search).output().expect("search");
+        // Without its manifest the store is no store, so that refresh ends at once.
+        assert!(
+            store.refresh_file("last-attempt").exists(),
+            "the search starts a refresh for what it could not read"
+        );
+        assert!(started.elapsed() < Duration::from_secs(30), "{hanging}");
+        assert!(during.status.success(), "{hanging}");
+        assert_eq!(found(&during), found(&before), "{hanging}");
+        let stderr = String::from_utf8_lossy(&during.stderr);
+        assert!(
+            stderr.contains("did not answer within 5 seconds")
+                && stderr.contains("can miss newer memories"),
+            "{hanging}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn search_uses_the_indexed_copies_of_curated_files_when_the_store_hangs_later() {
+    let store = IndexedStore::new("search-hanging-registry");
+    store.remember("The copper baseline is the first memory.");
+    let rule = store.root().join("rules/shared.md");
+    fs::create_dir_all(rule.parent().expect("rules")).expect("rules folder");
+    fs::write(&rule, "The copper rule is shared.\n").expect("curated file");
+    let registry = store.root().join("entities.toml");
+    fs::write(&registry, "schema_version = 1\n").expect("registry");
+    store.hm(&["refresh", "--quiet"]).assert().success();
+    // The index looks current by this file's time; the search then reads it.
+    let status = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "touch -r \"$1\" \"$2\" && rm \"$1\" && mkfifo \"$1\" && touch -r \"$2\" \"$1\"",
+            "sh",
+        ])
+        .arg(&registry)
+        .arg(store.dir.join("time"))
+        .status()
+        .expect("replace registry");
+    assert!(status.success());
+    store
+        .hm(&["search", "copper"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("The copper baseline"))
+        .stdout(predicate::str::contains("The copper rule is shared."))
+        .stderr(predicate::str::contains("copies in the local index"))
+        .stderr(predicate::str::contains("did not answer").not());
+}
+
+#[test]
+fn background_refresh_waits_for_the_index_when_told_to() {
+    let store = IndexedStore::new("refresh-wait-for-index");
+    store.remember("The copper baseline is the first memory.");
+    let index_writer = hold_index_lock(&store.cache(), &store.root());
+    let arguments = ["refresh", "--background", "--json", "--wait-for-index"];
+    let mut waiting = store.hm(&arguments);
+    let waiting = std::thread::spawn(move || waiting.output().expect("refresh"));
+    store
+        .hm(&arguments[..3])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"coalesced\": true"));
+    drop(index_writer);
+    let output = waiting.join().expect("waiting refresh");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("refresh json");
+    assert_eq!(report["refreshed"], true, "{report}");
+}
+
+#[test]
+fn search_of_one_project_stays_narrow_while_the_store_hangs() {
+    let store = IndexedStore::new("search-hanging-store-project");
+    for project in ["alpha", "beta"] {
+        store
+            .hm(&[
+                "remember",
+                "--project-id",
+                project,
+                "--text",
+                &format!("The copper baseline of {project}."),
+            ])
+            .assert()
+            .success();
+    }
+    // Written in the project, but not memory of the project.
+    store
+        .hm(&[
+            "remember",
+            "--project-id",
+            "alpha",
+            "--scope",
+            "global",
+            "--text",
+            "The copper baseline of everyone.",
+        ])
+        .assert()
+        .success();
+    store.hm(&["refresh", "--quiet"]).assert().success();
+    let project_only = [
+        "search",
+        "copper baseline",
+        "--project-id",
+        "alpha",
+        "--project-only",
+    ];
+    let expect_alpha_only = || {
+        store
+            .hm(&project_only)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("The copper baseline of alpha."))
+            .stdout(predicate::str::contains("hits: 1\n"));
+    };
+    expect_alpha_only();
+    make_hanging_file(&store.root().join("manifest.toml"));
+    fs::write(store.refresh_file("last-attempt"), "").expect("recent attempt");
+    expect_alpha_only();
+    // Nothing was written at that time.
+    store
+        .hm(&[
+            "search",
+            "copper baseline",
+            "--since",
+            "2100-01-01T00:00:00Z",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("hits: 0"));
+}
+
+#[test]
+fn search_fails_in_time_when_a_hanging_store_has_no_index() {
+    let store = IndexedStore::new("search-hanging-store-no-index");
+    add_hanging_note(&store.root());
+    store
+        .hm(&["search", "anything"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("has no local index yet"));
+}
+
+#[test]
+fn doctor_reports_an_index_refresh_that_fails_until_one_succeeds() {
+    let store = IndexedStore::new("doctor-failed-refresh");
+    store.remember("The copper baseline is the first memory.");
+    store.hm(&["refresh", "--quiet"]).assert().success();
+    assert_eq!(store.refresh_check()["status"], "pass");
+
+    let damaged = store.root().join("inbox/notes/2000/01/01/damaged.md");
+    fs::create_dir_all(damaged.parent().expect("day")).expect("create day");
+    fs::write(&damaged, "not front matter").expect("damaged note");
+    fs::remove_file(store.refresh_file("last-success")).expect("remove stamp");
+    for _ in 0..2 {
+        store
+            .hm(&["refresh", "--background", "--quiet"])
+            .assert()
+            .success();
+    }
+    assert!(
+        !store.refresh_file("last-success").exists(),
+        "a refresh that misses something is no success"
+    );
+    let check = store.refresh_check();
+    assert_eq!(check["status"], "warn");
+    let message = check["message"].as_str().expect("message");
+    assert!(message.contains("damaged.md"), "{message}");
+
+    fs::remove_file(&damaged).expect("repair store");
+    store
+        .hm(&["refresh", "--background", "--quiet"])
+        .assert()
+        .success();
+    assert_eq!(store.refresh_check()["status"], "pass");
+}
+
+#[test]
+fn doctor_reports_an_index_refresh_that_was_stopped() {
+    let store = IndexedStore::new("doctor-stopped-refresh");
+    store.remember("The copper baseline is the first memory.");
+    store.hm(&["refresh", "--quiet"]).assert().success();
+    add_hanging_note(&store.root());
+    let foreign = store.root().join("inbox/notes/2000/01/01/foreign.md");
+    fs::write(&foreign, "not read in this test").expect("foreign note");
+    let mut refresh = common::hermetic_hm_process()
+        .arg("--config")
+        .arg(store.config())
+        .args(["--store", "personal", "refresh", "--background", "--quiet"])
+        .spawn()
+        .expect("start refresh");
+    let note = store.refresh_file("unfinished.json");
+    for _ in 0..200 {
+        if note.is_file() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let running = store.refresh_check();
+    refresh.kill().expect("stop refresh");
+    refresh.wait().expect("reap refresh");
+    assert_eq!(running["status"], "pass", "{running}");
+
+    let stopped = store.refresh_check();
+    assert_eq!(stopped["status"], "warn");
+    let message = stopped["message"].as_str().expect("message");
+    assert!(message.contains("stopped before it finished"), "{message}");
+
+    // A search that can read the store again brings what was missing.
+    fs::remove_file(&foreign).expect("remove foreign note");
+    fs::remove_file(store.root().join("inbox/notes/2000/01/01/hangs.md")).expect("store is back");
+    store.hm(&["search", "copper"]).assert().success();
+    assert_eq!(store.refresh_check()["status"], "pass");
+}
+
+#[test]
+fn doctor_warns_while_another_attempt_runs_after_a_failed_one() {
+    let store = IndexedStore::new("doctor-second-attempt");
+    store.remember("The copper baseline is the first memory.");
+    store.hm(&["refresh", "--quiet"]).assert().success();
+    fs::write(
+        store.refresh_file("unfinished.json"),
+        r#"{"since":"2026-01-01T00:00:00Z","attempts":2}"#,
+    )
+    .expect("note of a second attempt");
+    let index_writer = hold_index_lock(&store.cache(), &store.root());
+    let check = store.refresh_check();
+    drop(index_writer);
+    assert_eq!(check["status"], "warn");
+    let message = check["message"].as_str().expect("message");
+    assert!(message.contains("another one is running"), "{message}");
+}
+
+#[test]
+fn doctor_reports_an_index_refresh_that_could_not_read_the_store() {
+    let store = IndexedStore::new("doctor-unreadable-store");
+    store.remember("The copper baseline is the first memory.");
+    store.hm(&["refresh", "--quiet"]).assert().success();
+    let manifest = store.root().join("manifest.toml");
+    let contents = fs::read(&manifest).expect("read manifest");
+    fs::write(&manifest, "not a manifest").expect("damage manifest");
+    store
+        .hm(&["refresh", "--background", "--quiet"])
+        .assert()
+        .failure();
+    fs::write(&manifest, contents).expect("repair manifest");
+    assert_eq!(store.refresh_check()["status"], "warn");
+}
+
+#[test]
+fn doctor_does_not_complain_about_a_memory_deleted_by_hand() {
+    let store = IndexedStore::new("doctor-deleted-note");
+    store.remember("The copper baseline is the first memory.");
+    let deleted = store.remember("The zirconium memory is deleted by hand.");
+    store.hm(&["refresh", "--quiet"]).assert().success();
+    for path in ["note_path", "event_path"] {
+        fs::remove_file(deleted[path].as_str().expect("path")).expect("delete file");
+    }
+    for arguments in [&["refresh", "--quiet"][..], &["refresh", "--background"]] {
+        store.hm(arguments).assert().success();
+        assert_eq!(store.refresh_check()["status"], "pass", "{arguments:?}");
+    }
 }

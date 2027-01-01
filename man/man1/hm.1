@@ -48,7 +48,8 @@ Search curated and remembered memory, with optional inbox inclusion and
 explanations. Search spans project identities by default; a project hint boosts
 related results, while
 .B --project-only
-narrows to that project.
+narrows to that project. When the store is slow to read, search answers from the
+local index after a few seconds and warns that newer memories can be missing.
 .TP
 .B get
 Print one memory by id, including one too large for hook context. Notes come
@@ -76,7 +77,9 @@ Reconcile a candidate fact into memory using add, update, delete, or noop
 decisions.
 .TP
 .B refresh
-Rebuild indexes and derived state.
+Read the whole store again and rebuild indexes and derived state. Needed only
+after an edit that kept a file's size and modification time; otherwise indexes
+follow on their own.
 .TP
 .B flush
 Publish queued offline writes where the selected store supports it.

@@ -6,13 +6,26 @@ use crate::{
 };
 use anyhow::Result;
 use clap::{Args, Subcommand};
-use hive_memory::config::Config;
-use hive_memory::{hook as memory_hook, index, outbox, path as memory_path, recall_cutoff, write};
+use hive_memory::config::{Config, StoreConfig};
+use hive_memory::{
+    hook as memory_hook, index, outbox, path as memory_path, recall_cutoff, refresh_state, write,
+};
 use std::time::{Duration, Instant};
 
 /// Hard ceiling for detached refresh children. They may be killed at any time:
 /// indexes are disposable, and `outbox::flush` resumes its own half-done work.
 pub(super) const BACKGROUND_REFRESH_WATCHDOG_SECS: u64 = 300;
+
+/// When a detached refresh stops reading files and publishes what it has.
+///
+/// On a cloud mount each file that is not cached costs a download, so a large
+/// backlog does not fit below the ceiling above. Publishing before it makes the
+/// next refresh go on instead of starting over.
+const BACKGROUND_READ_BUDGET: Duration = Duration::from_secs(240);
+const _: () = assert!(
+    BACKGROUND_READ_BUDGET.as_secs() + 30 <= BACKGROUND_REFRESH_WATCHDOG_SECS,
+    "a refresh needs time to publish what it has read"
+);
 
 /// Time a detached refresh may spend on starting queued items of one store.
 /// Each item costs several syncs on the mount; the index must get its turn.
@@ -50,6 +63,9 @@ pub(crate) struct RefreshArgs {
     /// Publish queued offline writes and refresh indexes in a bounded detached child.
     #[arg(long, hide = true)]
     background: bool,
+    /// Wait while another process writes the index instead of leaving it the work.
+    #[arg(long, hide = true, requires = "background")]
+    wait_for_index: bool,
     /// Emit machine-readable output.
     #[arg(long)]
     json: bool,
@@ -127,6 +143,7 @@ pub(crate) fn run_outbox(command: OutboxCommand, context: CliContext) -> Result<
 }
 
 pub(crate) fn run_refresh(args: RefreshArgs, context: CliContext) -> Result<()> {
+    let read_deadline = Instant::now() + BACKGROUND_READ_BUDGET;
     if args.background {
         // A blocked FUSE syscall cannot be cancelled safely in-process. Keep a
         // detached refresh bounded by terminating the child; the published
@@ -202,7 +219,14 @@ pub(crate) fn run_refresh(args: RefreshArgs, context: CliContext) -> Result<()> 
         }
     }
 
-    let refreshed = refresh_and_record(&args, &config, &context, receipt_cursor, refresh_lock);
+    let refreshed = refresh_and_record(
+        &args,
+        &config,
+        &context,
+        receipt_cursor,
+        refresh_lock,
+        read_deadline,
+    );
     if !args.background {
         return emit_refresh_report(&refreshed?, &args);
     }
@@ -211,7 +235,7 @@ pub(crate) fn run_refresh(args: RefreshArgs, context: CliContext) -> Result<()> 
     // comes after everything this session waits for, because the mount of another
     // store may hang until the watchdog ends this child. A broken index or store
     // is no reason to keep the writes of the others.
-    let flush = publish_queued(&config, context.store.as_deref());
+    let flush = publish_queued(&config, context.store.as_deref(), read_deadline);
     let mut report = refreshed?;
     report.record_flush(&flush);
     emit_refresh_report(&report, &args)
@@ -225,6 +249,7 @@ fn refresh_and_record(
     context: &CliContext,
     receipt_cursor: Option<RefreshReceiptCursor>,
     refresh_lock: Option<memory_hook::RefreshLock>,
+    read_deadline: Instant,
 ) -> Result<RefreshReport> {
     let use_fresh_index = args.background
         && receipt_cursor
@@ -232,35 +257,20 @@ fn refresh_and_record(
             .is_none_or(|cursor| cursor.unrefreshed == 0);
     // A receipt-driven child must eventually publish the generation containing
     // that write. Periodic maintenance can still coalesce immediately.
-    let wait_for_rebuild_lock = args.background && !use_fresh_index;
+    let wait_for_rebuild_lock = args.background && (!use_fresh_index || args.wait_for_index);
     let mut report = if args.background {
         perform_background(
             config,
             context.store.as_deref(),
             use_fresh_index,
             wait_for_rebuild_lock,
+            read_deadline,
         )?
     } else {
         perform(config, args.force)?
     };
-    if args.background && report.refreshed {
-        let refresh_key = context
-            .store
-            .as_deref()
-            .and_then(|store_name| {
-                config
-                    .stores
-                    .get(store_name)
-                    .map(|store| index::store_cache_key(store_name, &store.root))
-            })
-            .unwrap_or_else(|| "all-stores".to_owned());
-        let success = config
-            .state_dir
-            .join("background-refresh")
-            .join(format!("{refresh_key}.last-success"));
-        if let Err(err) = write::write_atomic(&success, b"", &hook_options(config)) {
-            eprintln!("warning: background refresh success stamp skipped: {err}");
-        }
+    if args.background && report.refreshed && context.store.is_none() {
+        stamp_success(config, "all-stores");
     }
     let receipts_covered = if let Some(cursor) = receipt_cursor.as_ref() {
         cursor.unrefreshed > 0
@@ -481,7 +491,11 @@ fn flush_outbox(
 /// Nobody reads a detached child's exit status, so failures are only warnings.
 /// An item that cannot be published stays queued for the next refresh, and
 /// `hm doctor` reports it.
-fn publish_queued(config: &Config, first: Option<&str>) -> outbox::FlushReport {
+fn publish_queued(
+    config: &Config,
+    first: Option<&str>,
+    read_deadline: Instant,
+) -> outbox::FlushReport {
     let mut stores = config.stores.keys().collect::<Vec<_>>();
     stores.sort_by_key(|store| Some(store.as_str()) != first);
     let mut report = outbox::FlushReport::default();
@@ -500,7 +514,7 @@ fn publish_queued(config: &Config, first: Option<&str>) -> outbox::FlushReport {
             && let Err(err) = refresh_indexes(
                 config,
                 Some(store),
-                false,
+                IndexUpdate::Changed { read_deadline },
                 true,
                 Duration::from_secs(BACKGROUND_REFRESH_WATCHDOG_SECS - 1),
             )
@@ -521,8 +535,13 @@ pub(crate) fn perform(config: &Config, forced: bool) -> Result<RefreshReport> {
         anyhow::bail!("flush failed for {} item(s)", flush.failed);
     }
 
-    let index_refresh =
-        refresh_indexes(config, None, false, true, std::time::Duration::from_secs(1))?;
+    let index_refresh = refresh_indexes(
+        config,
+        None,
+        IndexUpdate::Everything,
+        true,
+        std::time::Duration::from_secs(1),
+    )?;
 
     Ok(RefreshReport {
         indexes: index_refresh.maintained,
@@ -543,6 +562,7 @@ fn perform_background(
     store_name: Option<&str>,
     use_fresh_index: bool,
     wait_for_rebuild_lock: bool,
+    read_deadline: Instant,
 ) -> Result<RefreshReport> {
     if let Some(store_name) = store_name
         && !config.stores.contains_key(store_name)
@@ -552,7 +572,11 @@ fn perform_background(
     let index_refresh = refresh_indexes(
         config,
         store_name,
-        use_fresh_index,
+        if use_fresh_index {
+            IndexUpdate::IfStale { read_deadline }
+        } else {
+            IndexUpdate::Changed { read_deadline }
+        },
         wait_for_rebuild_lock,
         std::time::Duration::from_secs(BACKGROUND_REFRESH_WATCHDOG_SECS - 1),
     )?;
@@ -581,10 +605,21 @@ struct IndexRefreshReport {
     coalesced: usize,
 }
 
+/// How much of a store an index refresh reads.
+#[derive(Debug, Clone, Copy)]
+enum IndexUpdate {
+    /// Every file: also finds an edit that kept size and modification time.
+    Everything,
+    /// New and changed files, until the deadline.
+    Changed { read_deadline: Instant },
+    /// Nothing while the index is fresh, otherwise as `Changed`.
+    IfStale { read_deadline: Instant },
+}
+
 fn refresh_indexes(
     config: &Config,
     selected_store: Option<&str>,
-    use_fresh_index: bool,
+    update: IndexUpdate,
     wait_for_rebuild_lock: bool,
     rebuild_wait_budget: std::time::Duration,
 ) -> Result<IndexRefreshReport> {
@@ -608,108 +643,64 @@ fn refresh_indexes(
     let mut eligible = 0usize;
     let mut coalesced = 0usize;
     let rebuild_wait_started = std::time::Instant::now();
-    'stores: for (store_name, store_config) in &config.stores {
+    for (store_name, store_config) in &config.stores {
         if selected_store.is_some_and(|selected| selected != store_name) {
             continue;
         }
-        if !store_config.root.join("manifest.toml").is_file() {
-            continue;
-        }
-        eligible += 1;
-        // A successful refresh is also a trustworthy last-seen observation for
-        // offline write binding. Use the shared helper so a stale advisory
-        // identity repairs itself without weakening manifest checks.
-        crate::read_store_manifest(config, store_name, store_config)?;
         // Serialize the whole rebuild+publish (JSONL + Tantivy) for this store's
         // shared cache artifact under one host-local, cache-key-scoped lock so
         // concurrent `hm refresh` runs or lazy read rebuilds cannot redundantly
         // scan the store or fight over the Tantivy writer. If another rebuild
         // already holds the lock, skip this store: that other run is producing
         // the same artifact, so this is a safe coalesce, not a dropped update.
-        let _rebuild_lock = loop {
+        let rebuild_lock = loop {
             match index::try_rebuild_lock(&config.cache_dir, store_name, &store_config.root)? {
-                Some(lock) => break lock,
-                None if wait_for_rebuild_lock => {
-                    if rebuild_wait_started.elapsed() >= rebuild_wait_budget {
-                        coalesced += 1;
-                        continue 'stores;
-                    }
+                Some(lock) => break Some(lock),
+                None if wait_for_rebuild_lock
+                    && rebuild_wait_started.elapsed() < rebuild_wait_budget =>
+                {
                     std::thread::sleep(std::time::Duration::from_millis(25));
                 }
-                None => {
-                    coalesced += 1;
-                    continue 'stores;
-                }
+                None => break None,
             }
         };
-        // Periodic background checks with no write receipts only need to prove
-        // the atomic local generation still matches canonical metadata. Keep
-        // explicit and receipt-driven refreshes on the full parse path so they
-        // also recover content-only edits whose timestamps were preserved.
-        let cached = if use_fresh_index {
-            let report = index::load_fresh_index(&index::LoadIndexInput {
-                store_name,
-                store_root: &store_config.root,
-                cache_dir: &config.cache_dir,
-                options: write::AtomicWriteOptions {
-                    fsync: config.storage.fsync.into(),
-                    ..write::AtomicWriteOptions::default()
-                },
-                // Freshness validation does not use path-case behavior. Avoid
-                // the canonical case probe unless a rebuild is actually needed.
-                path_case: memory_path::PathCase::Sensitive,
-            })?;
-            match report {
-                Some(report)
-                    if !report.projection.complete
-                        && mark_incomplete_retry_due(config, store_name, &store_config.root) =>
-                {
-                    None
-                }
-                report => report,
+        let initialized = || store_config.root.join("manifest.toml").is_file();
+        let Some(_rebuild_lock) = rebuild_lock else {
+            if initialized() {
+                eligible += 1;
+                coalesced += 1;
             }
-        } else {
-            None
+            continue;
         };
-        let (entries, warnings, current) = if let Some(report) = cached {
-            let current = report.projection.complete;
-            (report.entries, report.warnings, current)
-        } else {
-            // We already hold the cache-key lock, so call the direct rebuild
-            // API. The general lazy loader would try to acquire the same
-            // non-reentrant lock and mistake this process for a contender.
-            let report = index::rebuild_index(index::RebuildIndexInput {
-                store_name,
-                store_root: &store_config.root,
-                cache_dir: &config.cache_dir,
-                options: write::AtomicWriteOptions {
-                    fsync: config.storage.fsync.into(),
-                    ..write::AtomicWriteOptions::default()
-                },
-                path_case: memory_path::resolve_case(
-                    &config.storage.case_sensitive,
-                    &store_config.root,
-                ),
-            })?;
-            (report.entries, report.warnings, report.current)
-        };
-        for warning in &warnings {
-            eprintln!("warning: {}: {}", warning.path.display(), warning.message);
+        // From here on the store is touched, and a mount can hang at any call.
+        let store_key = index::store_cache_key(store_name, &store_config.root);
+        let attempt = refresh_state::start(&config.state_dir, &store_key, hook_options(config));
+        if !initialized() {
+            attempt.withdraw();
+            continue;
         }
-        // Keep the full-text index fresh off the hot path so the prompt-submit
-        // hook can query BM25 cheaply (it never rebuilds). No-op unless the
-        // tantivy backend is enabled.
-        // TODO(perf): this re-reads canonical notes that rebuild_store_index just
-        // read to extract search documents; a later phase should share one
-        // document-extraction pass between the JSONL and Tantivy indexes.
-        // A malformed sibling makes the generation incomplete, but every good
-        // row in the published best-available JSONL must still reach Tantivy.
-        // Keep completion status separate so callers never call it fully current.
-        super::search::refresh_tantivy_index(config, store_name, &store_config.root, &entries);
+        eligible += 1;
+        let progress = match refresh_store(config, store_name, store_config, update) {
+            Ok(progress) => progress,
+            Err(err) => {
+                attempt.fail(&err.to_string());
+                return Err(err);
+            }
+        };
+        match progress {
+            StoreProgress::Current => {
+                attempt.finish();
+                stamp_success(config, &store_key);
+                current_indexes += 1;
+            }
+            StoreProgress::NothingMissing => {
+                attempt.finish();
+                stamp_success(config, &store_key);
+            }
+            StoreProgress::Behind(reason) => attempt.fail(&reason),
+            StoreProgress::StillIncomplete => attempt.withdraw(),
+        }
         maintained += 1;
-        if current {
-            current_indexes += 1;
-        }
     }
     Ok(IndexRefreshReport {
         maintained,
@@ -719,15 +710,130 @@ fn refresh_indexes(
     })
 }
 
+fn stamp_success(config: &Config, refresh_key: &str) {
+    let stamp = refresh_state::success_stamp(&config.state_dir, refresh_key);
+    if let Err(err) = write::write_atomic(&stamp, b"", &hook_options(config)) {
+        eprintln!("warning: refresh success stamp skipped: {err}");
+    }
+}
+
+/// What a refresh of one store achieved.
+enum StoreProgress {
+    /// The index represents the store.
+    Current,
+    /// The index has all of the store, and rows whose files are gone.
+    NothingMissing,
+    /// The index misses something, for this reason.
+    Behind(String),
+    /// Known to be incomplete, and not yet time to try again.
+    StillIncomplete,
+}
+
+/// Bring both indexes of one store up to date. The caller holds its index lock.
+fn refresh_store(
+    config: &Config,
+    store_name: &str,
+    store_config: &StoreConfig,
+    update: IndexUpdate,
+) -> Result<StoreProgress> {
+    // A successful refresh is also a trustworthy last-seen observation for
+    // offline write binding. Use the shared helper so a stale advisory
+    // identity repairs itself without weakening manifest checks.
+    crate::read_store_manifest(config, store_name, store_config)?;
+    // Periodic background checks with no write receipts only need to prove
+    // the atomic local generation still matches canonical metadata. A
+    // receipt-driven refresh reads the files that changed. Only an explicit
+    // one parses everything, so that it also recovers content-only edits
+    // whose timestamps were preserved.
+    let cached = if matches!(update, IndexUpdate::IfStale { .. }) {
+        let report = index::load_fresh_index(&index::LoadIndexInput {
+            store_name,
+            store_root: &store_config.root,
+            cache_dir: &config.cache_dir,
+            options: write::AtomicWriteOptions {
+                fsync: config.storage.fsync.into(),
+                ..write::AtomicWriteOptions::default()
+            },
+            // Freshness validation does not use path-case behavior. Avoid
+            // the canonical case probe unless a rebuild is actually needed.
+            path_case: memory_path::PathCase::Sensitive,
+        })?;
+        match report {
+            Some(report)
+                if !report.projection.complete
+                    && mark_incomplete_retry_due(config, store_name, &store_config.root) =>
+            {
+                None
+            }
+            // From an older `hm`: let the update note which files each row
+            // came from while that can still be proven without reading.
+            Some(report) if !report.reusable => None,
+            report => report,
+        }
+    } else {
+        None
+    };
+    let (entries, warnings, progress) = if let Some(report) = cached {
+        let progress = if report.projection.complete {
+            StoreProgress::Current
+        } else {
+            StoreProgress::StillIncomplete
+        };
+        (report.entries, report.warnings, progress)
+    } else {
+        // We already hold the cache-key lock, so call the direct rebuild
+        // API. The general lazy loader would try to acquire the same
+        // non-reentrant lock and mistake this process for a contender.
+        let input = index::RebuildIndexInput {
+            store_name,
+            store_root: &store_config.root,
+            cache_dir: &config.cache_dir,
+            options: hook_options(config),
+            path_case: memory_path::resolve_case(
+                &config.storage.case_sensitive,
+                &store_config.root,
+            ),
+        };
+        let report = match update {
+            IndexUpdate::Everything => index::rebuild_index(input)?,
+            IndexUpdate::Changed { read_deadline } | IndexUpdate::IfStale { read_deadline } => {
+                index::update_index(input, Some(read_deadline))?
+            }
+        };
+        let progress = match &report.shortfall {
+            _ if report.current => StoreProgress::Current,
+            Some(warning) => {
+                StoreProgress::Behind(format!("{}: {}", warning.path.display(), warning.message))
+            }
+            None => StoreProgress::NothingMissing,
+        };
+        (report.entries, report.warnings, progress)
+    };
+    for warning in &warnings {
+        eprintln!("warning: {}: {}", warning.path.display(), warning.message);
+    }
+    // Keep the full-text index fresh off the hot path so the prompt-submit
+    // hook can query BM25 cheaply (it never rebuilds). No-op unless the
+    // tantivy backend is enabled.
+    // A malformed sibling makes the generation incomplete, but every good
+    // row in the published best-available JSONL must still reach Tantivy.
+    // Keep completion status separate so callers never call it fully current.
+    super::search::refresh_tantivy_index(config, store_name, &store_config.root, &entries);
+    Ok(progress)
+}
+
 fn mark_incomplete_retry_due(
     config: &Config,
     store_name: &str,
     store_root: &std::path::Path,
 ) -> bool {
-    let stamp = config.state_dir.join("background-refresh").join(format!(
-        "{}.incomplete-last-attempt",
-        index::store_cache_key(store_name, store_root)
-    ));
+    let stamp = config
+        .state_dir
+        .join(refresh_state::REFRESH_DIR)
+        .join(format!(
+            "{}.incomplete-last-attempt",
+            index::store_cache_key(store_name, store_root)
+        ));
     let recent = std::fs::metadata(&stamp)
         .and_then(|metadata| metadata.modified())
         .ok()

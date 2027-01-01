@@ -10,13 +10,13 @@ use crate::{event, path as memory_path, write};
 use fs4::{FileExt, TryLockError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
 use std::fmt::{self, Display};
 use std::fs::{self, File, OpenOptions};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use time::OffsetDateTime;
 
 // Bumped to 9 when the freshness fingerprint started folding canonical file
@@ -58,6 +58,27 @@ pub const FINGERPRINT_ROOTS: [&str; 5] =
 /// rename makes data and fingerprint visible together; a reader can no longer
 /// validate a fingerprint against entries from a different rebuild run.
 const INDEX_HEADER_FORMAT_VERSION: u32 = 1;
+
+/// Version of the rules that turn a note and its event into an index row.
+///
+/// An update keeps the rows of unchanged files without reading those files, so
+/// a change to what a row holds (parsing, entity extraction) must bump this.
+/// Unlike the schema version above, a bump leaves the published index readable
+/// for hooks while the rows are read again.
+const INDEX_ROW_VERSION: u32 = 1;
+
+/// Rules behind the rows of an index that names none, written by an `hm` from
+/// before [`INDEX_ROW_VERSION`]. Never changes.
+const UNNAMED_ROW_VERSION: u32 = 1;
+
+/// How often one update starts over because files changed while it ran.
+///
+/// Rows read in an earlier round are kept, so a further round reads only what
+/// changed meanwhile.
+const MAX_UPDATE_ROUNDS: usize = 4;
+
+/// How many notes an update may read after its deadline to gain one row.
+const MAX_LATE_READS: usize = 16;
 
 /// Cap on how many bytes a cached index file may be before a read declines it.
 ///
@@ -185,6 +206,15 @@ pub struct RebuildIndexReport {
     /// checks retain a previous generation after observing an unstable or
     /// regressing canonical snapshot.
     pub current: bool,
+    /// New or changed notes that the deadline left unread. The published
+    /// generation then holds everything read so far and the next update goes on
+    /// from there.
+    pub unread: usize,
+    /// First reason why the index misses something that is in the store.
+    ///
+    /// Rows kept after their files vanished are no such reason: nothing is
+    /// missing then, although `current` is false.
+    pub shortfall: Option<IndexWarning>,
 }
 
 /// Result of loading or rebuilding one store index.
@@ -200,6 +230,10 @@ pub struct LoadIndexReport {
     pub warnings: Vec<IndexWarning>,
     /// Whether the canonical store was parsed to refresh the cache.
     pub rebuilt: bool,
+    /// Whether the next update can keep the rows of unchanged files.
+    pub reusable: bool,
+    /// New or changed notes that a deadline left unread.
+    pub unread: usize,
 }
 
 /// Canonical-free read model consumed by latency-sensitive lifecycle hooks.
@@ -282,7 +316,18 @@ struct IndexHeader {
     /// Canonical-free hook read model published with the index generation.
     #[serde(default)]
     projection: Option<LocalIndexProjection>,
+    /// Rules the rows were built with; 0 in files of an older `hm`.
+    #[serde(default)]
+    row_version: u32,
+    /// For each row, in row order, the identity of the files it was read from
+    /// (see [`row_identity`]), or [`UNKNOWN_IDENTITY`] when the row has to be
+    /// read again. Empty in files of an older `hm`.
+    #[serde(default)]
+    row_identities: Vec<u64>,
 }
+
+/// Identity of a row whose files have to be read again.
+const UNKNOWN_IDENTITY: u64 = 0;
 
 /// Non-fatal index rebuild warning.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -447,7 +492,21 @@ fn lock_path_matches_file(_file: &File, _path: &Path) -> std::io::Result<bool> {
 /// advisory lock so two sessions cannot redundantly scan the store or fight over
 /// the Tantivy writer. Interactive contenders condition-wait for the current
 /// owner, then consume its fresh publication or take ownership themselves.
+///
+/// Only new and changed files are read (see [`update_index`]).
 pub fn load_or_rebuild_index(input: LoadIndexInput<'_>) -> Result<LoadIndexReport, IndexError> {
+    load_or_update_index(input, None)
+}
+
+/// [`load_or_rebuild_index`] that stops reading files at `deadline`.
+///
+/// What was read until then is published and returned, with a warning that says
+/// how much is missing. The walk over the store is not bounded: a caller that
+/// must not wait for a hanging mount runs this on a thread of its own.
+pub fn load_or_update_index(
+    input: LoadIndexInput<'_>,
+    deadline: Option<Instant>,
+) -> Result<LoadIndexReport, IndexError> {
     if let Some(report) = load_fresh_index(&input)? {
         return Ok(report);
     }
@@ -483,19 +542,24 @@ pub fn load_or_rebuild_index(input: LoadIndexInput<'_>) -> Result<LoadIndexRepor
         return Ok(report);
     }
 
-    let report = rebuild_index(RebuildIndexInput {
-        store_name: input.store_name,
-        store_root: input.store_root,
-        cache_dir: input.cache_dir,
-        options: input.options,
-        path_case: input.path_case,
-    })?;
+    let report = update_index(
+        RebuildIndexInput {
+            store_name: input.store_name,
+            store_root: input.store_root,
+            cache_dir: input.cache_dir,
+            options: input.options,
+            path_case: input.path_case,
+        },
+        deadline,
+    )?;
     Ok(LoadIndexReport {
         path: report.path,
         entries: report.entries,
         projection: report.projection,
         warnings: report.warnings,
         rebuilt: report.published,
+        reusable: true,
+        unread: report.unread,
     })
 }
 
@@ -507,6 +571,7 @@ pub fn load_or_rebuild_index(input: LoadIndexInput<'_>) -> Result<LoadIndexRepor
 pub fn load_fresh_index(input: &LoadIndexInput<'_>) -> Result<Option<LoadIndexReport>, IndexError> {
     let path = scoped_index_path(input.cache_dir, input.store_name, input.store_root);
     if let Some((header, entries)) = read_fresh_generation(&path, input.store_root)? {
+        let reusable = header_rows_identified(&header, &entries);
         let projection =
             hydrate_local_projection(header.projection.expect("checked projection"), &entries);
         let warnings = incomplete_projection_warnings(&path, &projection);
@@ -516,6 +581,8 @@ pub fn load_fresh_index(input: &LoadIndexInput<'_>) -> Result<Option<LoadIndexRe
             projection,
             warnings,
             rebuilt: false,
+            reusable,
+            unread: 0,
         }));
     }
 
@@ -582,6 +649,7 @@ pub fn load_cached_index(
     if header.fingerprint.store_root != input.store_root.display().to_string() {
         return Ok(None);
     }
+    let reusable = header_rows_identified(&header, &entries);
     let projection = match header.fingerprint.schema_version {
         INDEX_FINGERPRINT_SCHEMA_VERSION if header_generation_valid(&header, &entries) => {
             header.projection.expect("validated projection")
@@ -606,6 +674,8 @@ pub fn load_cached_index(
         projection,
         warnings,
         rebuilt: false,
+        reusable,
+        unread: 0,
     }))
 }
 
@@ -626,100 +696,411 @@ fn incomplete_projection_warnings(
 
 /// Rebuild one store's JSONL triage index from canonical inbox files.
 ///
+/// Reads every file. On a cloud mount that is one download per file, so only an
+/// explicit refresh does it; everything else uses [`update_index`].
+///
 /// Rebuilds are intentionally deterministic: note paths are sorted before
 /// parsing, and entries are written in path order. Paired event metadata wins
 /// when it parses cleanly; malformed events warn and fall back to note metadata
 /// so one bad sidecar does not make the whole index unusable.
 pub fn rebuild_index(input: RebuildIndexInput<'_>) -> Result<RebuildIndexReport, IndexError> {
-    rebuild_index_with_policy(input)
+    rebuild_index_with_policy(input, false, None)
 }
+
+/// Bring one store's index up to date, reading only new and changed files.
+///
+/// A row is kept without reading its files when path, size, and mtime of the
+/// note and of its event are those it was built from: the same rule by which
+/// [`load_fresh_index`] trusts a whole index. An edit that keeps both size and
+/// mtime therefore needs [`rebuild_index`].
+///
+/// Past `deadline` no further file is read. The generation published then
+/// covers what was read, never counts as fresh, and the next update reads the
+/// rest. Notes are read newest first, and each update gains at least one row
+/// unless many newer notes cannot be used.
+pub fn update_index(
+    input: RebuildIndexInput<'_>,
+    deadline: Option<Instant>,
+) -> Result<RebuildIndexReport, IndexError> {
+    rebuild_index_with_policy(input, true, deadline)
+}
+
+/// The published generation an index update starts from.
+struct PreviousGeneration {
+    header: IndexHeader,
+    entries: Vec<IndexEntry>,
+    projection: LocalIndexProjection,
+}
+
+impl PreviousGeneration {
+    fn read(path: &Path, store_root: &Path) -> Option<Self> {
+        let (header, entries) = read_index_inner(path).ok()?;
+        let header = header?;
+        if header.fingerprint.store_root != store_root.display().to_string() {
+            return None;
+        }
+        let projection = previous_local_projection(&header, &entries)?;
+        Some(Self {
+            header,
+            entries,
+            projection,
+        })
+    }
+
+    /// Rows that an update can keep, by note path, with the identity of the
+    /// files they were read from.
+    fn reusable_rows(&self, scan: &CanonicalScan, registry: &entity::EntityRegistry) -> KnownRows {
+        // Entity ids in a row come from the registry it was built with.
+        if !header_generation_valid(&self.header, &self.entries)
+            || self.projection.entity_registry != *registry
+        {
+            return KnownRows::new();
+        }
+        if header_rows_identified(&self.header, &self.entries) {
+            return self
+                .entries
+                .iter()
+                .zip(&self.header.row_identities)
+                .filter(|(_, identity)| **identity != UNKNOWN_IDENTITY)
+                .map(|(entry, identity)| (entry.note_path.clone(), (*identity, entry.clone())))
+                .collect();
+        }
+        if INDEX_ROW_VERSION != UNNAMED_ROW_VERSION
+            || self.header.row_version != 0
+            || !self.header.row_identities.is_empty()
+            || !self.projection.complete
+        {
+            return KnownRows::new();
+        }
+        // An older `hm` recorded only the sum over all files. If that sum is
+        // still right without the files that no row knows, then no other file
+        // changed, and today's identities are those the rows were read from.
+        let mut unclaimed = scan.identities.clone();
+        let mut rows = KnownRows::new();
+        for entry in &self.entries {
+            let Some(event_path) = event_path_of(entry) else {
+                return KnownRows::new();
+            };
+            let identity = row_identity(&scan.identities, &entry.note_path, &event_path);
+            unclaimed.remove(&identity_key(&entry.note_path));
+            unclaimed.remove(&identity_key(&event_path));
+            if identity != UNKNOWN_IDENTITY {
+                rows.insert(entry.note_path.clone(), (identity, entry.clone()));
+            }
+        }
+        let new_files = unclaimed
+            .iter()
+            .filter(|(path, _)| path.starts_with("inbox/"))
+            .fold(0u64, |sum, (_, identity)| sum.wrapping_add(*identity));
+        if scan.files_combined.wrapping_sub(new_files)
+            == self.header.fingerprint.canonical_files_combined
+        {
+            rows
+        } else {
+            KnownRows::new()
+        }
+    }
+}
+
+/// Rows by note path, with the identity of the files they were read from.
+type KnownRows = HashMap<String, (u64, IndexEntry)>;
 
 fn rebuild_index_with_policy(
     input: RebuildIndexInput<'_>,
+    keep_unchanged: bool,
+    deadline: Option<Instant>,
 ) -> Result<RebuildIndexReport, IndexError> {
     let path = scoped_index_path(input.cache_dir, input.store_name, input.store_root);
-    let previous = read_index_inner(&path)
-        .ok()
-        .and_then(|(header, entries)| header.map(|header| (header, entries)))
-        .and_then(|(header, entries)| {
-            if header.fingerprint.store_root != input.store_root.display().to_string() {
-                return None;
-            }
-            previous_local_projection(&header, &entries)
-                .map(|projection| (header, entries, projection))
-        });
-    let fingerprint_before = canonical_fingerprint(input.store_root)?;
-    let mut entries = Vec::new();
+    let previous = PreviousGeneration::read(&path, input.store_root);
+    let mut earlier_round: Option<(entity::EntityRegistry, KnownRows)> = None;
     let mut warnings = Vec::new();
-    let registry = entity::EntityRegistry::load_for_store(input.store_root)
-        .map_err(|err| IndexError::EntityRegistry(err.to_string()))?;
-    let notes_root = input.store_root.join("inbox/notes");
-    for note_path in note_paths(&notes_root)? {
-        let relative_note_path = relative_path(input.store_root, &note_path, input.path_case);
-        let contents = match fs::read_to_string(&note_path) {
-            Ok(contents) => contents,
-            Err(err) => {
-                warnings.push(IndexWarning {
-                    path: note_path,
-                    message: format!("read note: {err}"),
-                });
-                continue;
-            }
+    for _ in 0..MAX_UPDATE_ROUNDS {
+        let before = scan_canonical(input.store_root)?;
+        // Loaded after the scan, which holds its time: a later change makes the
+        // scans differ, and the next round starts with the new registry.
+        let registry = entity::EntityRegistry::load_for_store(input.store_root)
+            .map_err(|err| IndexError::EntityRegistry(err.to_string()))?;
+        let mut known = match earlier_round.take() {
+            // Rows carry entity ids of the registry they were built with.
+            Some((used, known)) if used == registry => known,
+            _ => match &previous {
+                Some(previous) if keep_unchanged => previous.reusable_rows(&before, &registry),
+                _ => KnownRows::new(),
+            },
         };
-        let parsed = match note::parse_note(&contents) {
-            Ok(note) => note,
-            Err(err) => {
-                warnings.push(IndexWarning {
-                    path: note_path,
-                    message: err.to_string(),
-                });
-                continue;
-            }
-        };
-
-        let created_at = parse_rfc3339(&relative_note_path, &parsed.front_matter.created_at)?;
-        let expected_event_path = input.store_root.join(event::event_relative_path(
-            &parsed.front_matter.id,
-            created_at,
-        ));
-        let relative_event_path =
-            relative_path(input.store_root, &expected_event_path, input.path_case);
-        let event = read_paired_event(&expected_event_path, &parsed.front_matter.id, &mut warnings);
-        entries.push(entry_from_note(
-            &parsed.front_matter,
-            &parsed.body,
-            &relative_note_path,
-            event.as_ref().map(|_| relative_event_path.as_str()),
-            event.as_ref(),
+        warnings.clear();
+        let candidate = read_rows(
+            &input,
+            &before,
             &registry,
-        ));
+            &mut known,
+            deadline,
+            &mut warnings,
+        )?;
+        let published = publish_rows(
+            &input,
+            &path,
+            previous.as_ref(),
+            &before,
+            &registry,
+            candidate,
+            &mut warnings,
+        )?;
+        if let Some(report) = published {
+            return Ok(report);
+        }
+        earlier_round = Some((registry, known));
     }
-    let mut snapshot_restored = false;
-    if let Some((previous_header, previous_entries, _)) = previous.as_ref() {
-        let restored = merge_regressed_snapshot(previous_entries, &mut entries);
-        if restored > 0 {
-            snapshot_restored = true;
+    match previous {
+        Some(previous) => {
+            let shortfall = IndexWarning {
+                path: input.store_root.to_path_buf(),
+                message: "retained last known good index: canonical view changed during rebuild"
+                    .to_owned(),
+            };
+            warnings.push(shortfall.clone());
+            Ok(RebuildIndexReport {
+                path,
+                entries: previous.entries,
+                projection: previous.projection,
+                warnings,
+                published: false,
+                current: false,
+                unread: 0,
+                shortfall: Some(shortfall),
+            })
+        }
+        None => Err(IndexError::Projection(
+            "canonical view changed during index rebuild; retry refresh".to_owned(),
+        )),
+    }
+}
+
+/// Rows of one pass over the notes, before they are published.
+#[derive(Default)]
+struct RowCandidate {
+    entries: Vec<IndexEntry>,
+    /// Identity by note path; a row without one is read again next time.
+    identities: HashMap<String, u64>,
+    /// Notes the deadline left unread.
+    unread: usize,
+    /// Count and identity sum of the files of those notes, which the published
+    /// fingerprint must not claim.
+    unread_files: usize,
+    unread_combined: u64,
+}
+
+/// Turn every note into a row: kept from `known` when its files are unchanged,
+/// read otherwise. Rows read here are added to `known`.
+fn read_rows(
+    input: &RebuildIndexInput<'_>,
+    scan: &CanonicalScan,
+    registry: &entity::EntityRegistry,
+    known: &mut KnownRows,
+    deadline: Option<Instant>,
+    warnings: &mut Vec<IndexWarning>,
+) -> Result<RowCandidate, IndexError> {
+    let mut candidate = RowCandidate::default();
+    let mut gained = 0usize;
+    let mut late_reads = 0usize;
+    let notes = note_paths(&input.store_root.join("inbox/notes"))?
+        .into_iter()
+        .map(|path| {
+            (
+                relative_path(input.store_root, &path, input.path_case),
+                path,
+            )
+        })
+        .collect::<Vec<_>>();
+    // Names that differ only in case share one row path when the store is taken
+    // for case-insensitive. Such a path does not say which file a row came from,
+    // so its notes are read each time.
+    let mut times_seen = HashMap::<&str, usize>::new();
+    for (relative, _) in &notes {
+        *times_seen.entry(relative).or_default() += 1;
+    }
+    // Newest first: when the deadline cuts this short, the memories that are
+    // most likely asked for are in.
+    for (relative_note_path, note_path) in notes.iter().rev() {
+        let ambiguous = times_seen[relative_note_path.as_str()] > 1;
+        if !ambiguous
+            && let Some((identity, entry)) = known.get(relative_note_path)
+            && let Some(event_path) = event_path_of(entry)
+            && *identity == row_identity(&scan.identities, relative_note_path, &event_path)
+        {
+            candidate
+                .identities
+                .insert(relative_note_path.clone(), *identity);
+            candidate.entries.push(entry.clone());
+            continue;
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            // A damaged note is read each time and gains nothing, so it must
+            // not use up the one read that brings every update further.
+            if gained > 0 || late_reads >= MAX_LATE_READS {
+                candidate.leave_unread(scan, note_path, input.store_root);
+                continue;
+            }
+            late_reads += 1;
+        }
+        let warnings_before = warnings.len();
+        let Some(entry) = read_row(input, note_path, relative_note_path, registry, warnings)?
+        else {
+            continue;
+        };
+        if entry.event_path.is_none()
+            && let Some(event_path) = derived_event_path(&entry)
+            && scan.identities.contains_key(&identity_key(&event_path))
+            && warnings.len() == warnings_before
+        {
+            warnings.push(IndexWarning {
+                path: input.store_root.join(event_path),
+                message: "event is in the store but could not be read".to_owned(),
+            });
+        }
+        // A row with a warning is best effort: read it again next time.
+        if !ambiguous
+            && warnings.len() == warnings_before
+            && let Some(event_path) = event_path_of(&entry)
+        {
+            let identity = row_identity(&scan.identities, relative_note_path, &event_path);
+            if identity != UNKNOWN_IDENTITY {
+                known.insert(relative_note_path.clone(), (identity, entry.clone()));
+                candidate
+                    .identities
+                    .insert(relative_note_path.clone(), identity);
+                gained += 1;
+            }
+        }
+        candidate.entries.push(entry);
+    }
+    candidate.entries.reverse();
+    Ok(candidate)
+}
+
+impl RowCandidate {
+    fn leave_unread(&mut self, scan: &CanonicalScan, note_path: &Path, store_root: &Path) {
+        self.unread += 1;
+        // The note alone is enough: a fingerprint without it is never fresh.
+        if let Ok(relative) = note_path.strip_prefix(store_root)
+            && let Some(identity) = scan
+                .identities
+                .get(&identity_key(&relative.to_string_lossy()))
+        {
+            self.unread_files += 1;
+            self.unread_combined = self.unread_combined.wrapping_add(*identity);
+        }
+    }
+}
+
+/// Read one note and its event from the store. `None` when the note cannot be
+/// used; `warnings` then says why.
+fn read_row(
+    input: &RebuildIndexInput<'_>,
+    note_path: &Path,
+    relative_note_path: &str,
+    registry: &entity::EntityRegistry,
+    warnings: &mut Vec<IndexWarning>,
+) -> Result<Option<IndexEntry>, IndexError> {
+    let contents = match fs::read_to_string(note_path) {
+        Ok(contents) => contents,
+        Err(err) => {
+            warnings.push(IndexWarning {
+                path: note_path.to_path_buf(),
+                message: format!("read note: {err}"),
+            });
+            return Ok(None);
+        }
+    };
+    let parsed = match note::parse_note(&contents) {
+        Ok(note) => note,
+        Err(err) => {
+            warnings.push(IndexWarning {
+                path: note_path.to_path_buf(),
+                message: err.to_string(),
+            });
+            return Ok(None);
+        }
+    };
+
+    let created_at = parse_rfc3339(relative_note_path, &parsed.front_matter.created_at)?;
+    let expected_event_path = input.store_root.join(event::event_relative_path(
+        &parsed.front_matter.id,
+        created_at,
+    ));
+    let relative_event_path =
+        relative_path(input.store_root, &expected_event_path, input.path_case);
+    let event = read_paired_event(&expected_event_path, &parsed.front_matter.id, warnings);
+    Ok(Some(entry_from_note(
+        &parsed.front_matter,
+        &parsed.body,
+        relative_note_path,
+        event.as_ref().map(|_| relative_event_path.as_str()),
+        event.as_ref(),
+        registry,
+    )))
+}
+
+/// Publish the rows of one pass. `None` when files changed since `before`, so
+/// that the rows may mix two states of the store.
+fn publish_rows(
+    input: &RebuildIndexInput<'_>,
+    path: &Path,
+    previous: Option<&PreviousGeneration>,
+    before: &CanonicalScan,
+    registry: &entity::EntityRegistry,
+    candidate: RowCandidate,
+    warnings: &mut Vec<IndexWarning>,
+) -> Result<Option<RebuildIndexReport>, IndexError> {
+    let RowCandidate {
+        mut entries,
+        mut identities,
+        unread,
+        unread_files,
+        unread_combined,
+    } = candidate;
+    let mut snapshot_restored = None;
+    if let Some(previous) = previous {
+        let restored = merge_regressed_snapshot(&previous.entries, &mut entries);
+        for note_path in &restored {
+            // Its files are missing or hidden right now: look again next time.
+            identities.remove(note_path);
+        }
+        // With unread notes, a restored row is an old version of one of them.
+        if !restored.is_empty() && unread == 0 {
+            snapshot_restored = Some(warnings.len());
             warnings.push(IndexWarning {
                 path: input.store_root.to_path_buf(),
                 message: format!(
-                    "retained {restored} last-known-good entr{} while publishing other readable memories; canonical view observed {} files/{} parsed entries versus {} previous entries",
-                    if restored == 1 { "y" } else { "ies" },
-                    previous_header.fingerprint.canonical_files,
+                    "retained {} last-known-good entr{} while publishing other readable memories; canonical view observed {} files/{} parsed entries versus {} previous entries",
+                    restored.len(),
+                    if restored.len() == 1 { "y" } else { "ies" },
+                    previous.header.fingerprint.canonical_files,
                     entries.len(),
-                    previous_entries.len()
+                    previous.entries.len()
                 ),
             });
         }
     }
+    if unread > 0 {
+        warnings.push(IndexWarning {
+            path: input.store_root.to_path_buf(),
+            message: format!(
+                "{unread} new or changed {} not read yet, results can miss {}; the next refresh goes on",
+                if unread == 1 { "memory" } else { "memories" },
+                if unread == 1 { "it" } else { "them" },
+            ),
+        });
+    }
     let (mut projection, projection_warnings) =
-        build_local_projection(input.store_root, &entries, &registry)?;
+        build_local_projection(input.store_root, &entries, registry)?;
     if !projection_warnings.is_empty()
-        && let Some((_, _, previous_projection)) = previous.as_ref()
+        && let Some(previous) = previous
     {
         restore_warned_curated_entries(
             input.store_root,
             &projection_warnings,
-            previous_projection,
+            &previous.projection,
             &mut projection,
         );
     }
@@ -730,64 +1111,216 @@ fn rebuild_index_with_policy(
     // atomic rename as the entries it describes. This closes the two-file race:
     // a reader can no longer see a fresh fingerprint paired with stale/partial
     // data, because there is exactly one file and one rename.
-    let fingerprint = canonical_fingerprint(input.store_root)?;
-    if fingerprint_before != fingerprint {
-        if let Some((_, previous_entries, previous_projection)) = previous.as_ref() {
-            warnings.push(IndexWarning {
-                path: input.store_root.to_path_buf(),
-                message: "retained last known good index: canonical view changed during rebuild"
-                    .to_owned(),
-            });
-            return Ok(RebuildIndexReport {
-                path,
-                entries: previous_entries.clone(),
-                projection: previous_projection.clone(),
-                warnings,
-                published: false,
-                current: false,
-            });
-        }
-        return Err(IndexError::Projection(
-            "canonical view changed during index rebuild; retry refresh".to_owned(),
-        ));
+    let mut fingerprint = canonical_fingerprint(input.store_root)?;
+    if before.fingerprint(input.store_root) != fingerprint {
+        return Ok(None);
     }
-    if let Some((previous_header, previous_entries, previous_projection)) = previous.as_ref()
-        && previous_header.fingerprint == fingerprint
-        && previous_entries == &entries
-        && previous_projection == &projection
+    // Claim only what was read, so that an unfinished index is never fresh.
+    fingerprint.canonical_files -= unread_files;
+    fingerprint.canonical_files_combined = fingerprint
+        .canonical_files_combined
+        .wrapping_sub(unread_combined);
+    let row_identities = entries
+        .iter()
+        .map(|entry| {
+            identities
+                .get(&entry.note_path)
+                .copied()
+                .unwrap_or(UNKNOWN_IDENTITY)
+        })
+        .collect::<Vec<_>>();
+    let current = projection.complete && snapshot_restored.is_none();
+    let shortfall = warnings
+        .iter()
+        .enumerate()
+        .find(|(position, _)| Some(*position) != snapshot_restored)
+        .map(|(_, warning)| warning.clone());
+    let mut report = |entries, projection, published| RebuildIndexReport {
+        path: path.to_path_buf(),
+        entries,
+        projection,
+        warnings: std::mem::take(warnings),
+        published,
+        current,
+        unread,
+        shortfall: shortfall.clone(),
+    };
+    if let Some(previous) = previous
+        && previous.header.fingerprint == fingerprint
+        && previous.header.row_version == INDEX_ROW_VERSION
+        && previous.header.row_identities == row_identities
+        && previous.entries == entries
+        && previous.projection == projection
     {
-        let current = projection.complete && !snapshot_restored;
-        return Ok(RebuildIndexReport {
-            path,
-            entries,
-            projection,
-            warnings,
-            published: false,
-            current,
-        });
+        return Ok(Some(report(entries, projection, false)));
     }
-    let jsonl = render_jsonl(&fingerprint, &projection, &entries)?;
+    write_generation(
+        path,
+        &fingerprint,
+        &projection,
+        &entries,
+        RowOrigin {
+            version: INDEX_ROW_VERSION,
+            identities: row_identities,
+        },
+        &input.options,
+    )?;
+    Ok(Some(report(entries, projection, true)))
+}
+
+/// Where the rows of a generation come from, as its header says it.
+struct RowOrigin {
+    version: u32,
+    identities: Vec<u64>,
+}
+
+fn write_generation(
+    path: &Path,
+    fingerprint: &IndexFingerprint,
+    projection: &LocalIndexProjection,
+    entries: &[IndexEntry],
+    rows: RowOrigin,
+    options: &write::AtomicWriteOptions,
+) -> Result<(), IndexError> {
+    let jsonl = render_jsonl(fingerprint, projection, entries, rows)?;
     if jsonl.len() as u64 > MAX_CACHED_INDEX_BYTES {
         return Err(IndexError::Projection(format!(
             "rendered index is {} bytes, over the {MAX_CACHED_INDEX_BYTES}-byte cache cap",
             jsonl.len()
         )));
     }
-    write::write_atomic(&path, jsonl.as_bytes(), &input.options).map_err(|err| IndexError::Io {
+    write::write_atomic(path, jsonl.as_bytes(), options).map_err(|err| IndexError::Io {
         action: "write index",
-        path: path.clone(),
+        path: path.to_path_buf(),
         message: err.to_string(),
     })?;
+    Ok(())
+}
 
-    let current = projection.complete && !snapshot_restored;
-    Ok(RebuildIndexReport {
-        path,
-        entries,
+/// Rows of an index to which [`add_written_note`] added one.
+#[derive(Debug)]
+pub struct AddedNote {
+    /// All rows of the index.
+    pub entries: Vec<IndexEntry>,
+    /// Keeps other writers out until the caller has brought the full-text index
+    /// to the same rows.
+    pub lock: RebuildLock,
+}
+
+/// Add one note that this process just wrote to the published index.
+///
+/// Returns `None` when there is no index to add to, another process is writing
+/// it, or the files change meanwhile or cannot be read without a warning; the
+/// next refresh then brings the note.
+/// Never walks the store, so it costs the same on a cloud mount as on a local
+/// disk. The caller's memory is safe either way.
+///
+/// The fingerprint grows by exactly the files of this note. The index counts as
+/// fresh afterwards only if nothing else changed.
+pub fn add_written_note(
+    input: &RebuildIndexInput<'_>,
+    note_path: &Path,
+    event_path: Option<&Path>,
+) -> Result<Option<AddedNote>, IndexError> {
+    let started = Instant::now();
+    let lock = loop {
+        match try_rebuild_lock(input.cache_dir, input.store_name, input.store_root)? {
+            Some(lock) => break lock,
+            None if started.elapsed() >= Duration::from_secs(1) => return Ok(None),
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    let path = scoped_index_path(input.cache_dir, input.store_name, input.store_root);
+    let Some(PreviousGeneration {
+        header,
+        mut entries,
         projection,
-        warnings,
-        published: true,
-        current,
-    })
+    }) = PreviousGeneration::read(&path, input.store_root)
+    else {
+        return Ok(None);
+    };
+    if !header_generation_valid(&header, &entries) {
+        return Ok(None);
+    }
+    let relative_note_path = relative_path(input.store_root, note_path, input.path_case);
+    let before = scan_files(input.store_root, note_path, event_path)?;
+    let mut warnings = Vec::new();
+    let Some(entry) = read_row(
+        input,
+        note_path,
+        &relative_note_path,
+        &projection.entity_registry,
+        &mut warnings,
+    )?
+    else {
+        return Ok(None);
+    };
+    let files = scan_files(input.store_root, note_path, event_path)?;
+    if files.identities != before.identities
+        || entry.event_path.is_some() != event_path.is_some()
+        || !warnings.is_empty()
+    {
+        return Ok(None);
+    }
+    if entries.iter().any(|other| other.id == entry.id) {
+        return Ok(Some(AddedNote { entries, lock }));
+    }
+    let mut fingerprint = header.fingerprint.clone();
+    fingerprint.canonical_files += files.files;
+    fingerprint.canonical_files_combined = fingerprint
+        .canonical_files_combined
+        .wrapping_add(files.files_combined);
+    fingerprint.latest_file_modified_nanos = fingerprint
+        .latest_file_modified_nanos
+        .max(files.latest_file_modified_nanos);
+    let position = entries
+        .iter()
+        .position(|other| other.note_path > relative_note_path)
+        .unwrap_or(entries.len());
+    // Rows of other rules, or of an `hm` that named none, stay marked as such:
+    // one new row says nothing about the others.
+    let mut rows = RowOrigin {
+        version: header.row_version,
+        identities: Vec::new(),
+    };
+    if header_rows_identified(&header, &entries) {
+        rows.identities = header.row_identities;
+        rows.identities.insert(
+            position,
+            event_path_of(&entry).map_or(UNKNOWN_IDENTITY, |event_path| {
+                row_identity(&files.identities, &relative_note_path, &event_path)
+            }),
+        );
+    }
+    entries.insert(position, entry);
+    write_generation(
+        &path,
+        &fingerprint,
+        &projection,
+        &entries,
+        rows,
+        &input.options,
+    )?;
+    Ok(Some(AddedNote { entries, lock }))
+}
+
+/// Scan only the files of one note.
+fn scan_files(
+    store_root: &Path,
+    note_path: &Path,
+    event_path: Option<&Path>,
+) -> Result<CanonicalScan, IndexError> {
+    let mut scan = CanonicalScan {
+        root_len: store_root.as_os_str().as_encoded_bytes().len(),
+        keep_identities: true,
+        ..CanonicalScan::default()
+    };
+    for file in std::iter::once(note_path).chain(event_path) {
+        let metadata = fs::metadata(file)
+            .map_err(|err| io_error("read canonical file metadata", file, err))?;
+        scan.add_file(file, &metadata)?;
+    }
+    Ok(scan)
 }
 
 /// Remove projections for vanished stores rooted in the OS temporary directory.
@@ -951,13 +1484,13 @@ fn prune_unreferenced_index_locks(cache_dir: &Path, indexes: &Path) -> Result<()
 fn merge_regressed_snapshot(
     previous_entries: &[IndexEntry],
     candidate_entries: &mut Vec<IndexEntry>,
-) -> usize {
+) -> Vec<String> {
     let mut positions = candidate_entries
         .iter()
         .enumerate()
         .map(|(index, entry)| (entry.id.clone(), index))
         .collect::<BTreeMap<_, _>>();
-    let mut restored = 0;
+    let mut restored = Vec::new();
     for previous in previous_entries {
         match positions.get(&previous.id).copied() {
             Some(index)
@@ -965,13 +1498,13 @@ fn merge_regressed_snapshot(
                     && candidate_entries[index].event_path.is_none() =>
             {
                 candidate_entries[index] = previous.clone();
-                restored += 1;
+                restored.push(previous.note_path.clone());
             }
             Some(_) => {}
             None => {
                 positions.insert(previous.id.clone(), candidate_entries.len());
                 candidate_entries.push(previous.clone());
-                restored += 1;
+                restored.push(previous.note_path.clone());
             }
         }
     }
@@ -1403,6 +1936,7 @@ fn render_jsonl(
     fingerprint: &IndexFingerprint,
     projection: &LocalIndexProjection,
     entries: &[IndexEntry],
+    rows: RowOrigin,
 ) -> Result<String, IndexError> {
     let mut output = String::new();
     let mut stored_projection = projection.clone();
@@ -1416,6 +1950,8 @@ fn render_jsonl(
         entries_sha256: index_entries_sha256(entries)?,
         projection_sha256: index_projection_sha256(&stored_projection)?,
         projection: Some(stored_projection),
+        row_version: rows.version,
+        row_identities: rows.identities,
     };
     let header_line =
         serde_json::to_string(&header).map_err(|err| IndexError::Json(err.to_string()))?;
@@ -1441,6 +1977,55 @@ fn header_generation_valid(header: &IndexHeader, entries: &[IndexEntry]) -> bool
             index_projection_sha256(projection)
                 .is_ok_and(|digest| digest == header.projection_sha256)
         })
+}
+
+/// Whether the header says for every row which files it was read from.
+fn header_rows_identified(header: &IndexHeader, entries: &[IndexEntry]) -> bool {
+    header.row_version == INDEX_ROW_VERSION && header.row_identities.len() == entries.len()
+}
+
+/// Store-relative path of the event that belongs to a row: the one it was read
+/// from, otherwise the one that could still arrive.
+fn event_path_of(entry: &IndexEntry) -> Option<String> {
+    entry
+        .event_path
+        .clone()
+        .or_else(|| derived_event_path(entry))
+}
+
+/// Path at which the writer of this record puts its event. `None` when the
+/// creation time cannot be parsed.
+fn derived_event_path(entry: &IndexEntry) -> Option<String> {
+    let created_at = OffsetDateTime::parse(
+        &entry.created_at,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()?;
+    Some(
+        event::event_relative_path(&entry.id, created_at)
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+/// Key of a store-relative path in a map of file identities.
+///
+/// Rows carry lower-case paths on a case-insensitive file system, while a walk
+/// sees the real spelling. Files that differ only in case share a key, and with
+/// it the sum of their identities, so a change to either is noticed.
+fn identity_key(relative_path: &str) -> String {
+    relative_path.to_lowercase()
+}
+
+/// Identity of the files behind one row: the note and, when there is one, its
+/// event. [`UNKNOWN_IDENTITY`] when the note is not among `files`.
+fn row_identity(files: &HashMap<String, u64>, note_path: &str, event_path: &str) -> u64 {
+    let Some(note) = files.get(&identity_key(note_path)) else {
+        return UNKNOWN_IDENTITY;
+    };
+    // Rotated, so that note and event cannot swap places unnoticed.
+    let event = files.get(&identity_key(event_path)).copied().unwrap_or(1);
+    note.rotate_left(1).wrapping_add(event).max(1)
 }
 
 fn index_projection_sha256(projection: &LocalIndexProjection) -> Result<String, IndexError> {
@@ -1534,37 +2119,80 @@ struct CanonicalScan {
     // XOR it does not cancel equal terms pairwise, and the per-file hash is
     // fully mixed, so an accidental collision needs a ~2^-64 coincidence.
     files_combined: u64,
+    // The same hashes by store-relative path, only for an update, which needs
+    // to know WHICH files changed.
+    keep_identities: bool,
+    identities: HashMap<String, u64>,
+    // Taken with the walk, so that two scans show a registry that changed
+    // between them.
+    entity_registry_modified_nanos: u128,
 }
 
 fn canonical_fingerprint(store_root: &Path) -> Result<IndexFingerprint, IndexError> {
+    Ok(walk_canonical(store_root, false)?.fingerprint(store_root))
+}
+
+/// Walk the canonical files and keep the identity of each.
+fn scan_canonical(store_root: &Path) -> Result<CanonicalScan, IndexError> {
+    walk_canonical(store_root, true)
+}
+
+fn walk_canonical(store_root: &Path, keep_identities: bool) -> Result<CanonicalScan, IndexError> {
     let mut scan = CanonicalScan {
         root_len: store_root.as_os_str().as_encoded_bytes().len(),
+        keep_identities,
+        entity_registry_modified_nanos: optional_modified_nanos(&store_root.join("entities.toml"))?,
         ..CanonicalScan::default()
     };
     for tree in FINGERPRINT_ROOTS {
         collect_canonical(&store_root.join(tree), &mut scan)?;
     }
-    Ok(IndexFingerprint {
-        // v8: entity extraction includes deterministic quoted/proper-name
-        // phrase links in addition to built-in aliases and the store registry.
-        // v9: folds canonical file count + newest file mtime into freshness and
-        // moves the fingerprint into the index header for atomic publish.
-        // v10: folds an order-independent XOR of per-file name hashes so a
-        // delete+add netting the same count under an mtime-preserving sync still
-        // invalidates the cache (file-SET membership, not just file count).
-        // v11: publishes curated records, project aliases, and entity aliases
-        // in the atomic local projection used by lifecycle hooks.
-        // v12 (unbumped widening): the per-file combine hashes (path, size,
-        // mtime) so synced in-place rewrites invalidate the cache.
-        schema_version: INDEX_FINGERPRINT_SCHEMA_VERSION,
-        store_root: store_root.display().to_string(),
-        canonical_dirs: scan.dirs,
-        latest_directory_modified_nanos: scan.latest_directory_modified_nanos,
-        canonical_files: scan.files,
-        latest_file_modified_nanos: scan.latest_file_modified_nanos,
-        canonical_files_combined: scan.files_combined,
-        entity_registry_modified_nanos: optional_modified_nanos(&store_root.join("entities.toml"))?,
-    })
+    Ok(scan)
+}
+
+impl CanonicalScan {
+    fn add_file(&mut self, path: &Path, metadata: &fs::Metadata) -> Result<(), IndexError> {
+        self.files += 1;
+        // One extra stat per file. The dirent is already warm from
+        // enumeration, so this stays cheap relative to a full note re-read,
+        // and it is what lets an mtime-preserving cloud-sync arrival be seen.
+        let (identity, modified) = file_identity(self.root_len, path, metadata)?;
+        self.latest_file_modified_nanos = self.latest_file_modified_nanos.max(modified);
+        self.files_combined = self.files_combined.wrapping_add(identity);
+        if self.keep_identities {
+            let relative = String::from_utf8_lossy(relative_bytes(self.root_len, path));
+            let sum = self
+                .identities
+                .entry(identity_key(relative.trim_start_matches('/')))
+                .or_default();
+            *sum = sum.wrapping_add(identity);
+        }
+        Ok(())
+    }
+
+    fn fingerprint(&self, store_root: &Path) -> IndexFingerprint {
+        IndexFingerprint {
+            // v8: entity extraction includes deterministic quoted/proper-name
+            // phrase links in addition to built-in aliases and the store registry.
+            // v9: folds canonical file count + newest file mtime into freshness and
+            // moves the fingerprint into the index header for atomic publish.
+            // v10: folds an order-independent XOR of per-file name hashes so a
+            // delete+add netting the same count under an mtime-preserving sync still
+            // invalidates the cache (file-SET membership, not just file count).
+            // v11: publishes curated records, project aliases, and entity aliases
+            // in the atomic local projection used by lifecycle hooks.
+            // v12 (unbumped widening): the per-file combine hashes (path, size,
+            // mtime) so synced in-place rewrites invalidate the cache.
+            schema_version: INDEX_FINGERPRINT_SCHEMA_VERSION,
+            store_root: store_root.display().to_string(),
+            canonical_dirs: self.dirs,
+            latest_directory_modified_nanos: self.latest_directory_modified_nanos,
+            canonical_files: self.files,
+            latest_file_modified_nanos: self.latest_file_modified_nanos,
+            canonical_files_combined: self.files_combined,
+            entity_registry_modified_nanos: self.entity_registry_modified_nanos,
+        }
+    }
 }
 
 fn optional_modified_nanos(path: &Path) -> Result<u128, IndexError> {
@@ -1624,28 +2252,32 @@ fn collect_canonical(root: &Path, scan: &mut CanonicalScan) -> Result<(), IndexE
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(err) => return Err(io_error("read canonical file metadata", &path, err)),
             };
-            scan.files += 1;
-            // One extra stat per file. The dirent is already warm from
-            // enumeration, so this stays cheap relative to a full note re-read,
-            // and it is what lets an mtime-preserving cloud-sync arrival be seen.
-            let modified = modified_nanos(
-                file_metadata
-                    .modified()
-                    .map_err(|err| io_error("read canonical file modified time", &path, err))?,
-            );
-            scan.latest_file_modified_nanos = scan.latest_file_modified_nanos.max(modified);
-            // Every walked path is `store_root.join(..)`, so slicing off the
-            // root bytes leaves the store-relative path.
-            let path_bytes = path.as_os_str().as_encoded_bytes();
-            let relative = path_bytes.get(scan.root_len..).unwrap_or(path_bytes);
-            scan.files_combined = scan.files_combined.wrapping_add(file_identity_hash(
-                relative,
-                file_metadata.len(),
-                modified,
-            ));
+            scan.add_file(&path, &file_metadata)?;
         }
     }
     Ok(())
+}
+
+/// Identity and mtime of one canonical file, from a `stat` the caller has.
+fn file_identity(
+    root_len: usize,
+    path: &Path,
+    metadata: &fs::Metadata,
+) -> Result<(u64, u128), IndexError> {
+    let modified = modified_nanos(
+        metadata
+            .modified()
+            .map_err(|err| io_error("read canonical file modified time", path, err))?,
+    );
+    let identity = file_identity_hash(relative_bytes(root_len, path), metadata.len(), modified);
+    Ok((identity, modified))
+}
+
+/// Every canonical path is `store_root.join(..)`, so slicing off the root bytes
+/// leaves the store-relative path.
+fn relative_bytes(root_len: usize, path: &Path) -> &[u8] {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    bytes.get(root_len..).unwrap_or(bytes)
 }
 
 fn modified_nanos(time: SystemTime) -> u128 {
@@ -3302,5 +3934,931 @@ mod tests {
         drop(first);
         let third = try_rebuild_lock(&cache, "personal", &root).expect("third lock");
         assert!(third.is_some(), "lock is reacquirable after drop");
+    }
+
+    /// Write a memory of its own minute, so that rows have a stable order.
+    fn write_numbered(root: &Path, number: i64, body: &str) -> memory::WriteRecordResult {
+        memory::write_record(memory::WriteRecordInput {
+            root,
+            manifest: &manifest(),
+            entry_kind: note::EntryKind::Remember,
+            created_at: timestamp() + time::Duration::minutes(number),
+            agent_id: "codex".to_owned(),
+            host_id: "taylor".to_owned(),
+            user_id: "chris".to_owned(),
+            session_id: None,
+            scope: "global".to_owned(),
+            confidence: note::Confidence::High,
+            body: body.to_owned(),
+            project_id: None,
+            subject: None,
+            kind: None,
+            valid_from: None,
+            valid_to: None,
+            supersedes: Vec::new(),
+            tags: Vec::new(),
+            audience: Vec::new(),
+            source_kind: None,
+            source_ref: None,
+            write_event: true,
+            options: options(),
+        })
+        .expect("write memory record")
+    }
+
+    fn rebuild_input<'a>(root: &'a Path, cache: &'a Path) -> RebuildIndexInput<'a> {
+        RebuildIndexInput {
+            store_name: "personal",
+            store_root: root,
+            cache_dir: cache,
+            options: options(),
+            path_case: memory_path::PathCase::Sensitive,
+        }
+    }
+
+    fn update(root: &Path, cache: &Path) -> RebuildIndexReport {
+        update_index(rebuild_input(root, cache), None).expect("update index")
+    }
+
+    /// Add a written note; the rows of the index, if it took the note.
+    fn add(
+        input: &RebuildIndexInput<'_>,
+        written: &memory::WriteRecordResult,
+    ) -> Option<Vec<IndexEntry>> {
+        add_written_note(input, &written.note_path, written.event_path.as_deref())
+            .expect("add note")
+            .map(|added| added.entries)
+    }
+
+    fn bodies(entries: &[IndexEntry]) -> Vec<&str> {
+        entries.iter().map(|entry| entry.body.trim()).collect()
+    }
+
+    /// Make both files of a memory unusable without a trace in size or mtime:
+    /// whoever reads one of them gets a warning or loses the row.
+    fn spoil(written: &memory::WriteRecordResult) {
+        for path in std::iter::once(&written.note_path).chain(&written.event_path) {
+            let modified = mtime(path);
+            let size = fs::metadata(path).expect("file size").len();
+            fs::write(path, vec![b'#'; usize::try_from(size).expect("small file")])
+                .expect("spoil file");
+            set_mtime(path, modified);
+        }
+    }
+
+    /// Turn the index into one of an `hm` that did not note identities.
+    fn strip_identities(root: &Path, cache: &Path) {
+        let path = scoped_index_path(cache, "personal", root);
+        let contents = fs::read_to_string(&path).expect("read index");
+        let (header, rows) = contents.split_once('\n').expect("header line");
+        let mut header: serde_json::Value = serde_json::from_str(header).expect("header json");
+        let fields = header.as_object_mut().expect("header object");
+        assert!(fields.remove("row_version").is_some());
+        assert!(fields.remove("row_identities").is_some());
+        fs::write(&path, format!("{header}\n{rows}")).expect("write old index");
+    }
+
+    #[test]
+    fn update_reads_only_new_and_changed_files() {
+        let root = temp_dir("update-reads-changed");
+        let cache = temp_dir("update-reads-changed-cache");
+        let unchanged = write_numbered(&root, 1, "Unchanged memory.");
+        let changed = write_numbered(&root, 2, "Changed memory.");
+        assert!(update(&root, &cache).current);
+        spoil(&unchanged);
+        retag_scope(&root, &changed, "user");
+        write_numbered(&root, 3, "New memory.");
+
+        let report = update(&root, &cache);
+
+        assert_eq!(report.warnings, Vec::new());
+        assert!(report.current && report.published);
+        assert_eq!(
+            bodies(&report.entries),
+            ["Unchanged memory.", "Changed memory.", "New memory."]
+        );
+        assert_eq!(report.entries[1].scope, "user");
+        assert!(index_is_fresh(&cache, "personal", &root).expect("freshness"));
+    }
+
+    #[test]
+    fn full_rebuild_reads_unchanged_files_too() {
+        let root = temp_dir("rebuild-reads-all");
+        let cache = temp_dir("rebuild-reads-all-cache");
+        let unchanged = write_numbered(&root, 1, "Unchanged memory.");
+        update(&root, &cache);
+        spoil(&unchanged);
+
+        let report = rebuild_index(rebuild_input(&root, &cache)).expect("rebuild");
+
+        assert!(!report.warnings.is_empty(), "the spoiled note was read");
+    }
+
+    #[test]
+    fn update_and_full_rebuild_agree() {
+        let root = temp_dir("update-agrees");
+        let cache = temp_dir("update-agrees-cache");
+        let other_cache = temp_dir("update-agrees-other-cache");
+        let first = write_numbered(&root, 5, "First memory about `hm`.");
+        write_numbered(&root, 2, "Second memory.");
+        update(&root, &cache);
+        retag_scope(&root, &first, "user");
+        write_numbered(&root, 1, "Older memory that arrives late.");
+        write_numbered(&root, 9, "Newest memory.");
+
+        let updated = update(&root, &cache);
+        let rebuilt = rebuild_index(rebuild_input(&root, &other_cache)).expect("rebuild");
+
+        assert_eq!(updated.entries, rebuilt.entries);
+        assert_eq!(updated.projection, rebuilt.projection);
+        let file = |cache: &Path| {
+            fs::read(scoped_index_path(cache, "personal", &root)).expect("index file")
+        };
+        assert_eq!(
+            file(&cache),
+            file(&other_cache),
+            "the same file, byte for byte"
+        );
+    }
+
+    #[test]
+    fn update_notices_a_change_of_the_event_alone() {
+        let root = temp_dir("update-event");
+        let cache = temp_dir("update-event-cache");
+        let written = write_numbered(&root, 1, "Memory with an event.");
+        update(&root, &cache);
+        let event = written.event_path.expect("event path");
+        let contents = fs::read_to_string(&event).expect("read event");
+        fs::write(&event, contents.replace("\"global\"", "\"user\"")).expect("change event");
+
+        assert_eq!(update(&root, &cache).entries[0].scope, "user");
+    }
+
+    #[test]
+    fn update_notices_a_change_of_an_event_dated_differently_from_its_note() {
+        let root = temp_dir("update-event-date");
+        let cache = temp_dir("update-event-date-cache");
+        let written = write_numbered(&root, 1, "Memory with a corrected date.");
+        let event = written.event_path.expect("event path");
+        let contents = fs::read_to_string(&event).expect("read event");
+        let day = written.note_path.parent().expect("day folder");
+        let date = day
+            .strip_prefix(root.join("inbox/notes"))
+            .expect("date below notes")
+            .to_string_lossy()
+            .replace('/', "-");
+        assert!(
+            contents.contains(&format!("\"created_at\": \"{date}")),
+            "{contents}"
+        );
+        let contents = contents.replace(
+            &format!("\"created_at\": \"{date}"),
+            "\"created_at\": \"2001-02-03",
+        );
+        fs::write(&event, &contents).expect("date event");
+        assert!(
+            update(&root, &cache).entries[0]
+                .created_at
+                .starts_with("2001-02-03")
+        );
+
+        fs::write(&event, contents.replace("\"global\"", "\"user\"")).expect("change event");
+
+        assert_eq!(update(&root, &cache).entries[0].scope, "user");
+    }
+
+    #[test]
+    fn update_notices_an_event_that_arrives_after_its_note() {
+        let root = temp_dir("update-late-event");
+        let cache = temp_dir("update-late-event-cache");
+        let written = write_numbered(&root, 1, "Memory whose event syncs later.");
+        let event = written.event_path.expect("event path");
+        let held_back = root.join("held-back.json");
+        fs::rename(&event, &held_back).expect("hold event back");
+        assert_eq!(update(&root, &cache).entries[0].event_path, None);
+
+        fs::rename(&held_back, &event).expect("event arrives");
+
+        assert!(update(&root, &cache).entries[0].event_path.is_some());
+    }
+
+    #[test]
+    fn update_keeps_reporting_a_row_whose_files_are_missing() {
+        let root = temp_dir("update-missing-event");
+        let cache = temp_dir("update-missing-event-cache");
+        let written = write_numbered(&root, 1, "Memory with a hidden event.");
+        update(&root, &cache);
+        let event = written.event_path.expect("event path");
+        let hidden = root.join("hidden.json");
+        fs::rename(&event, &hidden).expect("hide event");
+
+        for _ in 0..2 {
+            let report = update(&root, &cache);
+            assert!(!report.current, "a hidden file is no normal state");
+            assert_eq!(report.shortfall, None, "but the index misses nothing");
+            assert!(report.entries[0].event_path.is_some(), "last good row");
+        }
+        fs::rename(&hidden, &event).expect("event is back");
+        assert!(update(&root, &cache).current);
+    }
+
+    #[test]
+    fn update_reads_a_row_with_a_warning_again() {
+        let root = temp_dir("update-warned-row");
+        let cache = temp_dir("update-warned-row-cache");
+        let written = write_numbered(&root, 1, "Memory with a damaged event.");
+        let event = written.event_path.expect("event path");
+        fs::write(&event, "{").expect("damage event");
+        for _ in 0..2 {
+            let report = update(&root, &cache);
+            assert!(!report.current && !report.warnings.is_empty());
+            assert!(report.shortfall.is_some());
+        }
+    }
+
+    #[test]
+    fn update_past_its_deadline_gets_one_memory_further_each_time() {
+        let root = temp_dir("update-deadline");
+        let cache = temp_dir("update-deadline-cache");
+        for number in 1..=3 {
+            write_numbered(&root, number, &format!("Memory {number}."));
+        }
+        for read in 1..=3 {
+            let report = update_index(rebuild_input(&root, &cache), Some(Instant::now()))
+                .expect("update index");
+            assert_eq!(report.entries.len(), read);
+            assert_eq!(report.unread, 3 - read);
+            assert_eq!(report.current, read == 3);
+            assert_eq!(report.warnings.is_empty(), read == 3);
+            assert_eq!(
+                index_is_fresh(&cache, "personal", &root).expect("freshness"),
+                read == 3,
+                "an unfinished index never counts as fresh"
+            );
+        }
+    }
+
+    #[test]
+    fn unread_change_keeps_the_old_row_until_it_is_read() {
+        let root = temp_dir("update-deadline-change");
+        let cache = temp_dir("update-deadline-change-cache");
+        let first = write_numbered(&root, 1, "First memory.");
+        let second = write_numbered(&root, 2, "Second memory.");
+        update(&root, &cache);
+        retag_scope(&root, &first, "user");
+        retag_scope(&root, &second, "user");
+        let scopes = |report: &RebuildIndexReport| {
+            report
+                .entries
+                .iter()
+                .map(|entry| entry.scope.clone())
+                .collect::<Vec<_>>()
+        };
+        let now = || Some(Instant::now());
+
+        let partial = update_index(rebuild_input(&root, &cache), now()).expect("first update");
+        assert_eq!(scopes(&partial), ["global", "user"], "newest first");
+        assert_eq!((partial.unread, partial.current), (1, false));
+        let complete = update_index(rebuild_input(&root, &cache), now()).expect("second update");
+        assert_eq!(scopes(&complete), ["user", "user"]);
+        assert_eq!((complete.unread, complete.current), (0, true));
+    }
+
+    #[test]
+    fn load_says_how_many_memories_are_unread() {
+        let root = temp_dir("load-deadline");
+        let cache = temp_dir("load-deadline-cache");
+        for number in 1..=3 {
+            write_numbered(&root, number, &format!("Memory {number}."));
+        }
+        let report =
+            load_or_update_index(load_input("personal", &root, &cache), Some(Instant::now()))
+                .expect("load index");
+        assert_eq!((report.entries.len(), report.unread), (1, 2));
+        assert!(
+            report.warnings[0]
+                .message
+                .starts_with("2 new or changed memories not read yet")
+        );
+    }
+
+    #[test]
+    fn index_of_an_older_hm_is_taken_over_without_reading_it_again() {
+        let root = temp_dir("update-old-index");
+        let cache = temp_dir("update-old-index-cache");
+        let old = write_numbered(&root, 1, "Old memory.");
+        fs::create_dir_all(root.join("rules")).expect("rules dir");
+        fs::write(root.join("rules/shared.md"), "Shared rule.\n").expect("curated file");
+        update(&root, &cache);
+        strip_identities(&root, &cache);
+        let loaded = load_fresh_index(&load_input("personal", &root, &cache))
+            .expect("load")
+            .expect("still fresh");
+        assert!(!loaded.reusable);
+        spoil(&old);
+        write_numbered(&root, 2, "New memory.");
+
+        let report = update(&root, &cache);
+
+        assert_eq!(report.warnings, Vec::new());
+        assert_eq!(bodies(&report.entries), ["Old memory.", "New memory."]);
+        let loaded = load_fresh_index(&load_input("personal", &root, &cache))
+            .expect("load")
+            .expect("fresh");
+        assert!(loaded.reusable);
+    }
+
+    #[test]
+    fn index_of_an_older_hm_is_read_again_after_a_change_to_an_old_memory() {
+        let root = temp_dir("update-old-index-changed");
+        let cache = temp_dir("update-old-index-changed-cache");
+        let first = write_numbered(&root, 1, "First memory.");
+        write_numbered(&root, 2, "Second memory.");
+        update(&root, &cache);
+        strip_identities(&root, &cache);
+        retag_scope(&root, &first, "user");
+        write_numbered(&root, 3, "New memory.");
+
+        let report = update(&root, &cache);
+
+        assert_eq!(report.entries[0].scope, "user");
+        assert_eq!(report.entries.len(), 3);
+        assert!(report.current);
+    }
+
+    #[test]
+    fn index_of_an_older_hm_gets_identities_without_any_change() {
+        let root = temp_dir("update-old-index-same");
+        let cache = temp_dir("update-old-index-same-cache");
+        let old = write_numbered(&root, 1, "Old memory.");
+        update(&root, &cache);
+        strip_identities(&root, &cache);
+        spoil(&old);
+        assert_eq!(update(&root, &cache).warnings, Vec::new());
+        let loaded = load_fresh_index(&load_input("personal", &root, &cache))
+            .expect("load")
+            .expect("fresh");
+        assert!(loaded.reusable, "the next change reads one file, not all");
+    }
+
+    #[test]
+    fn incomplete_index_of_an_older_hm_is_read_again() {
+        let root = temp_dir("update-old-index-incomplete");
+        let cache = temp_dir("update-old-index-incomplete-cache");
+        let written = write_numbered(&root, 1, "Memory with a damaged event.");
+        fs::write(written.event_path.expect("event path"), "{").expect("damage event");
+        assert!(!update(&root, &cache).current);
+        strip_identities(&root, &cache);
+
+        let report = update(&root, &cache);
+
+        assert!(!report.current, "the damage is still there");
+        assert!(!report.warnings.is_empty());
+    }
+
+    #[test]
+    fn rows_of_other_rules_are_read_again() {
+        let root = temp_dir("update-row-version");
+        let cache = temp_dir("update-row-version-cache");
+        let written = write_numbered(&root, 1, "Memory.");
+        update(&root, &cache);
+        let path = scoped_index_path(&cache, "personal", &root);
+        let contents = fs::read_to_string(&path).expect("read index");
+        let current = format!("\"row_version\":{INDEX_ROW_VERSION}");
+        assert!(contents.contains(&current));
+        fs::write(&path, contents.replacen(&current, "\"row_version\":999", 1))
+            .expect("other rules");
+        spoil(&written);
+
+        assert!(
+            !update(&root, &cache).warnings.is_empty(),
+            "the note was read"
+        );
+    }
+
+    #[test]
+    fn update_finds_entities_of_a_changed_registry() {
+        let root = temp_dir("update-registry");
+        let cache = temp_dir("update-registry-cache");
+        write_numbered(&root, 1, "The quokka likes leaves.");
+        let before = update(&root, &cache).entries[0].entities.clone();
+        fs::write(
+            root.join("entities.toml"),
+            "schema_version = 1\n\n[[entity]]\nid = \"animal:quokka\"\naliases = [\"quokka\"]\n",
+        )
+        .expect("write registry");
+
+        let after = update(&root, &cache).entries[0].entities.clone();
+
+        assert_ne!(after, before);
+        assert!(
+            after.iter().any(|id| id.to_string().contains("quokka")),
+            "{after:?}"
+        );
+    }
+
+    #[test]
+    fn update_keeps_rows_on_a_case_insensitive_store() {
+        let root = temp_dir("update-case");
+        let cache = temp_dir("update-case-cache");
+        let insensitive = || RebuildIndexInput {
+            path_case: memory_path::PathCase::Insensitive,
+            ..rebuild_input(&root, &cache)
+        };
+        let old = write_numbered(&root, 1, "Old memory.");
+        update_index(insensitive(), None).expect("first update");
+        spoil(&old);
+        let new = write_numbered(&root, 2, "New memory.");
+        let added = add(&insensitive(), &new).expect("note is in the index");
+        assert_eq!(bodies(&added), ["Old memory.", "New memory."]);
+        spoil(&new);
+
+        let report = update_index(insensitive(), None).expect("second update");
+
+        assert_eq!(report.warnings, Vec::new());
+        assert_eq!(bodies(&report.entries), ["Old memory.", "New memory."]);
+    }
+
+    #[test]
+    fn files_that_appear_during_an_update_start_another_round() {
+        let root = temp_dir("update-round");
+        let cache = temp_dir("update-round-cache");
+        let first = write_numbered(&root, 1, "First memory.");
+        let input = rebuild_input(&root, &cache);
+        let path = scoped_index_path(&cache, "personal", &root);
+        let registry = entity::EntityRegistry::builtin();
+        let mut known = KnownRows::new();
+        let mut warnings = Vec::new();
+        let mut round = |known: &mut KnownRows, meanwhile: &dyn Fn()| {
+            let before = scan_canonical(&root).expect("scan");
+            let rows = read_rows(&input, &before, &registry, known, None, &mut warnings)
+                .expect("read rows");
+            meanwhile();
+            publish_rows(&input, &path, None, &before, &registry, rows, &mut warnings)
+                .expect("publish")
+        };
+        let interrupted = round(&mut known, &|| {
+            write_numbered(&root, 2, "Second memory.");
+        });
+        assert_eq!(interrupted, None);
+        assert!(!path.exists(), "a mixed state is not published");
+        // What the first round read is not read again.
+        spoil(&first);
+        let report = round(&mut known, &|| {}).expect("published");
+        assert_eq!(bodies(&report.entries), ["First memory.", "Second memory."]);
+    }
+
+    #[test]
+    fn registry_that_changes_during_an_update_starts_another_round() {
+        let root = temp_dir("update-registry-round");
+        let cache = temp_dir("update-registry-round-cache");
+        write_numbered(&root, 1, "The quokka likes leaves.");
+        let input = rebuild_input(&root, &cache);
+        let path = scoped_index_path(&cache, "personal", &root);
+        let registry = entity::EntityRegistry::builtin();
+        let mut warnings = Vec::new();
+        let before = scan_canonical(&root).expect("scan");
+        let rows = read_rows(
+            &input,
+            &before,
+            &registry,
+            &mut KnownRows::new(),
+            None,
+            &mut warnings,
+        )
+        .expect("read rows");
+        fs::write(
+            root.join("entities.toml"),
+            "schema_version = 1\n\n[[entity]]\nid = \"animal:quokka\"\naliases = [\"quokka\"]\n",
+        )
+        .expect("registry arrives");
+        let published = publish_rows(&input, &path, None, &before, &registry, rows, &mut warnings)
+            .expect("publish");
+        assert_eq!(published, None, "rows of the old registry are not current");
+    }
+
+    /// Put a pipe at `path` that gives its one reader `contents`, but only after
+    /// `meanwhile` ran. Join the result when the reader is done.
+    fn hold_reader(
+        path: &Path,
+        contents: Vec<u8>,
+        meanwhile: impl FnOnce() + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
+        fs::create_dir_all(path.parent().expect("parent")).expect("create folder");
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success());
+        let path = path.to_owned();
+        std::thread::spawn(move || {
+            let mut pipe = OpenOptions::new()
+                .write(true)
+                .open(path)
+                .expect("a reader opens the pipe");
+            meanwhile();
+            std::io::Write::write_all(&mut pipe, &contents).expect("answer reader");
+        })
+    }
+
+    #[test]
+    fn a_second_round_reads_rows_of_another_registry_again() {
+        let root = temp_dir("update-registry-rounds");
+        let cache = temp_dir("update-registry-rounds-cache");
+        write_numbered(&root, 1, "The quokka likes leaves.");
+        // Read last, when the row above is already built.
+        let last = root.join("inbox/notes/2000/01/01/last.md");
+        let (store, gone) = (root.clone(), last.clone());
+        let registry_arrives = hold_reader(&last, b"not a note".to_vec(), move || {
+            fs::write(
+                store.join("entities.toml"),
+                "schema_version = 1\n\n[[entity]]\nid = \"animal:quokka\"\naliases = [\"quokka\"]\n",
+            )
+            .expect("write registry");
+            fs::remove_file(gone).expect("remove pipe");
+        });
+
+        let report = update(&root, &cache);
+
+        registry_arrives.join().expect("writer");
+        assert!(report.current, "{:?}", report.warnings);
+        let entities = &report.entries[0].entities;
+        assert!(
+            entities.iter().any(|id| id.to_string().contains("quokka")),
+            "{entities:?}"
+        );
+    }
+
+    #[test]
+    fn a_second_round_keeps_what_the_first_one_read() {
+        let root = temp_dir("update-rounds");
+        let cache = temp_dir("update-rounds-cache");
+        let first = write_numbered(&root, 1, "First memory.");
+        let last = root.join("inbox/notes/2000/01/01/last.md");
+        let (store, gone) = (root.clone(), last.clone());
+        let note_arrives = hold_reader(&last, b"not a note".to_vec(), move || {
+            write_numbered(&store, 2, "Second memory.");
+            spoil(&first);
+            fs::remove_file(gone).expect("remove pipe");
+        });
+
+        let report = update(&root, &cache);
+
+        note_arrives.join().expect("writer");
+        assert_eq!(report.warnings, Vec::new());
+        assert_eq!(bodies(&report.entries), ["First memory.", "Second memory."]);
+    }
+
+    #[test]
+    fn a_note_that_changes_while_it_is_added_is_left_to_the_next_update() {
+        let root = temp_dir("add-changing-note");
+        let cache = temp_dir("add-changing-note-cache");
+        write_numbered(&root, 1, "Old memory.");
+        update(&root, &cache);
+        let mut new = write_numbered(&root, 2, "New memory.");
+        fs::remove_file(new.event_path.take().expect("event")).expect("remove event");
+        let old_contents = fs::read(&new.note_path).expect("read note");
+        retag_scope(&root, &new, "user");
+        let retagged = root.join("retagged");
+        fs::rename(&new.note_path, &retagged).expect("move note away");
+        let note_path = new.note_path.clone();
+        let retag = hold_reader(&new.note_path, old_contents, move || {
+            fs::rename(retagged, note_path).expect("retag arrives");
+        });
+
+        let added = add(&rebuild_input(&root, &cache), &new);
+
+        retag.join().expect("writer");
+        assert_eq!(added, None);
+        assert_eq!(update(&root, &cache).entries[1].scope, "user");
+    }
+
+    #[test]
+    fn notes_whose_names_differ_only_in_case_keep_their_own_rows() {
+        let root = temp_dir("update-case-twins");
+        let cache = temp_dir("update-case-twins-cache");
+        let day = root.join("inbox/notes/2026/05/16");
+        let first = write_numbered(&root, 1, "First twin.");
+        let second = write_numbered(&root, 2, "Second twin.");
+        fs::create_dir_all(&day).expect("day folder");
+        fs::rename(&first.note_path, day.join("twin.md")).expect("rename first");
+        fs::rename(&second.note_path, day.join("TWIN.md")).expect("rename second");
+        if fs::read_dir(&day).expect("day").count() < 2 {
+            return; // This file system cannot hold both names.
+        }
+        let insensitive = || RebuildIndexInput {
+            path_case: memory_path::PathCase::Insensitive,
+            ..rebuild_input(&root, &cache)
+        };
+        let sorted = |report: RebuildIndexReport| {
+            let mut bodies = report
+                .entries
+                .iter()
+                .map(|entry| entry.body.trim().to_owned())
+                .collect::<Vec<_>>();
+            bodies.sort();
+            bodies
+        };
+        let expected = ["First twin.", "Second twin."];
+        assert_eq!(
+            sorted(rebuild_index(insensitive()).expect("rebuild")),
+            expected
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                sorted(update_index(insensitive(), None).expect("update")),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn written_note_is_added_without_reading_others() {
+        let root = temp_dir("add-note");
+        let cache = temp_dir("add-note-cache");
+        let other_cache = temp_dir("add-note-other-cache");
+        let old = write_numbered(&root, 1, "Old memory.");
+        let later = write_numbered(&root, 7, "Later memory.");
+        update(&root, &cache);
+        let new = write_numbered(&root, 3, "New memory.");
+        let expected = rebuild_index(rebuild_input(&root, &other_cache)).expect("rebuild");
+        spoil(&old);
+        spoil(&later);
+
+        let entries = add(&rebuild_input(&root, &cache), &new).expect("note is in the index");
+
+        assert_eq!(entries, expected.entries, "same rows in the same order");
+        let cached = load_cached_index(&load_input("personal", &root, &cache))
+            .expect("cached read")
+            .expect("valid index");
+        assert_eq!(cached.entries, expected.entries);
+        assert_eq!(cached.projection, expected.projection);
+        // The next refresh has nothing to read, not even the new note.
+        spoil(&new);
+        let report = update(&root, &cache);
+        assert_eq!(report.warnings, Vec::new());
+        assert_eq!(report.entries, expected.entries);
+        assert!(report.current);
+    }
+
+    #[test]
+    fn adding_a_note_does_not_hide_the_arrival_of_another() {
+        let root = temp_dir("add-note-sync");
+        let cache = temp_dir("add-note-sync-cache");
+        write_numbered(&root, 1, "Old memory.");
+        update(&root, &cache);
+        write_numbered(&root, 2, "Memory of another machine.");
+        let new = write_numbered(&root, 3, "New memory.");
+        assert!(add(&rebuild_input(&root, &cache), &new).is_some());
+
+        assert!(!index_is_fresh(&cache, "personal", &root).expect("freshness"));
+        assert_eq!(update(&root, &cache).entries.len(), 3);
+    }
+
+    #[test]
+    fn note_added_to_the_index_of_an_older_hm_keeps_it_provable() {
+        let root = temp_dir("add-note-old-index");
+        let cache = temp_dir("add-note-old-index-cache");
+        let old = write_numbered(&root, 1, "Old memory.");
+        update(&root, &cache);
+        strip_identities(&root, &cache);
+        let new = write_numbered(&root, 2, "New memory.");
+        let added = add(&rebuild_input(&root, &cache), &new).expect("note is in the index");
+        assert_eq!(added.len(), 2);
+        spoil(&old);
+        spoil(&new);
+
+        let report = update(&root, &cache);
+
+        assert_eq!(report.warnings, Vec::new());
+        assert_eq!(bodies(&report.entries), ["Old memory.", "New memory."]);
+    }
+
+    #[test]
+    fn note_without_an_event_can_be_added() {
+        let root = temp_dir("add-note-no-event");
+        let cache = temp_dir("add-note-no-event-cache");
+        write_numbered(&root, 1, "Old memory.");
+        update(&root, &cache);
+        let new = write_record(&root, false);
+        add(&rebuild_input(&root, &cache), &new).expect("note is in the index");
+        spoil(&new);
+        assert_eq!(update(&root, &cache).warnings, Vec::new());
+    }
+
+    #[test]
+    fn event_that_the_scan_saw_is_never_silently_missing_from_a_row() {
+        let root = temp_dir("update-event-vanishes");
+        let cache = temp_dir("update-event-vanishes-cache");
+        let written = write_numbered(&root, 1, "Memory whose event blinks.");
+        let scan = scan_canonical(&root).expect("scan");
+        fs::remove_file(written.event_path.expect("event path")).expect("event blinks");
+        let mut warnings = Vec::new();
+        let rows = read_rows(
+            &rebuild_input(&root, &cache),
+            &scan,
+            &entity::EntityRegistry::builtin(),
+            &mut KnownRows::new(),
+            None,
+            &mut warnings,
+        )
+        .expect("read rows");
+        assert_eq!(rows.entries.len(), 1);
+        assert_eq!(rows.identities.len(), 0, "the row is read again next time");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+
+    #[test]
+    fn note_with_a_damaged_event_is_left_to_the_next_update() {
+        let root = temp_dir("add-note-damaged");
+        let cache = temp_dir("add-note-damaged-cache");
+        write_numbered(&root, 1, "Old memory.");
+        update(&root, &cache);
+        let new = write_numbered(&root, 2, "New memory.");
+        fs::write(new.event_path.as_ref().expect("event path"), "{").expect("damage event");
+        assert_eq!(add(&rebuild_input(&root, &cache), &new), None);
+        assert!(!update(&root, &cache).current);
+    }
+
+    #[test]
+    fn added_note_does_not_vouch_for_rows_of_other_rules() {
+        let root = temp_dir("add-note-row-version");
+        let cache = temp_dir("add-note-row-version-cache");
+        let old = write_numbered(&root, 1, "Old memory.");
+        update(&root, &cache);
+        let path = scoped_index_path(&cache, "personal", &root);
+        let contents = fs::read_to_string(&path).expect("read index");
+        let current = format!("\"row_version\":{INDEX_ROW_VERSION}");
+        fs::write(&path, contents.replacen(&current, "\"row_version\":999", 1))
+            .expect("other rules");
+        let new = write_numbered(&root, 2, "New memory.");
+        assert!(add(&rebuild_input(&root, &cache), &new).is_some());
+        spoil(&old);
+        assert!(
+            !update(&root, &cache).warnings.is_empty(),
+            "the old note was read"
+        );
+    }
+
+    #[test]
+    fn damaged_notes_do_not_stop_an_update_past_its_deadline() {
+        let root = temp_dir("update-deadline-damaged");
+        let cache = temp_dir("update-deadline-damaged-cache");
+        for number in 1..=3 {
+            write_numbered(&root, number, &format!("Memory {number}."));
+        }
+        let newest = write_numbered(&root, 9, "Damaged memory.");
+        fs::write(&newest.note_path, "not front matter").expect("damage note");
+        let mut lengths = Vec::new();
+        for _ in 0..3 {
+            let report = update_index(rebuild_input(&root, &cache), Some(Instant::now()))
+                .expect("update index");
+            lengths.push(bodies(&report.entries).join(" "));
+        }
+        assert_eq!(
+            lengths,
+            [
+                "Memory 3.",
+                "Memory 2. Memory 3.",
+                "Memory 1. Memory 2. Memory 3."
+            ]
+        );
+    }
+
+    #[test]
+    fn many_damaged_notes_do_not_keep_an_update_busy_past_its_deadline() {
+        let root = temp_dir("update-deadline-many-damaged");
+        let cache = temp_dir("update-deadline-many-damaged-cache");
+        let damaged = MAX_LATE_READS + 5;
+        for number in 0..damaged {
+            let number = i64::try_from(number).expect("small number");
+            let written = write_numbered(&root, number, "Damaged memory.");
+            fs::write(&written.note_path, "not front matter").expect("damage note");
+        }
+        let report =
+            update_index(rebuild_input(&root, &cache), Some(Instant::now())).expect("update index");
+        assert_eq!(report.unread, 5);
+    }
+
+    #[test]
+    fn added_note_goes_to_its_place_in_the_order() {
+        let root = temp_dir("add-note-order");
+        let cache = temp_dir("add-note-order-cache");
+        let mut written = (1..=3)
+            .map(|number| write_numbered(&root, number, &format!("Memory {number}.")))
+            .collect::<Vec<_>>();
+        let expected = update(&root, &cache).entries;
+        written.sort_by(|left, right| left.note_path.cmp(&right.note_path));
+        for written in &written {
+            // An index that lacks exactly this note, whatever its place.
+            let cache = temp_dir("add-note-order-partial-cache");
+            let event = written.event_path.as_ref().expect("event path");
+            let (note_aside, event_aside) = (root.join("note-aside"), root.join("event-aside"));
+            fs::rename(&written.note_path, &note_aside).expect("note aside");
+            fs::rename(event, &event_aside).expect("event aside");
+            assert_eq!(update(&root, &cache).entries.len(), 2);
+            fs::rename(&note_aside, &written.note_path).expect("note back");
+            fs::rename(&event_aside, event).expect("event back");
+            assert_eq!(
+                add(&rebuild_input(&root, &cache), written).as_ref(),
+                Some(&expected)
+            );
+        }
+    }
+
+    #[test]
+    fn index_is_fresh_after_an_added_note_when_folder_times_do_not_move() {
+        // As on a Drive mount.
+        let root = temp_dir("add-note-fresh");
+        let cache = temp_dir("add-note-fresh-cache");
+        let old = write_numbered(&root, 1, "Old memory.");
+        set_mtime(&old.note_path, SystemTime::now() - Duration::from_secs(60));
+        update(&root, &cache);
+        let folders = snapshot_mtimes(&root);
+        let new = write_numbered(&root, 2, "New memory.");
+        restore_mtimes(&folders);
+        assert!(add(&rebuild_input(&root, &cache), &new).is_some());
+        assert!(index_is_fresh(&cache, "personal", &root).expect("freshness"));
+    }
+
+    #[test]
+    fn update_finishes_although_files_change_while_it_runs() {
+        let root = temp_dir("update-rounds");
+        let cache = temp_dir("update-rounds-cache");
+        let written = write_numbered(&root, 1, "Memory from the pipe.");
+        let contents = fs::read(&written.note_path).expect("read note");
+        fs::remove_file(written.event_path.expect("event path")).expect("remove event");
+        fs::remove_file(&written.note_path).expect("remove note");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&written.note_path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success());
+        // Whoever reads the note waits for this thread, so it acts in the middle
+        // of each round. Not joined: it may wait for a reader that never comes.
+        let (pipe, store) = (written.note_path, root.clone());
+        std::thread::spawn(move || {
+            for round in 1..=MAX_UPDATE_ROUNDS {
+                let mut writer = OpenOptions::new()
+                    .write(true)
+                    .open(&pipe)
+                    .expect("open pipe");
+                let answer = if round == 1 {
+                    write_numbered(&store, 2, "Memory that arrives meanwhile.");
+                    b"not front matter".as_slice()
+                } else {
+                    &contents
+                };
+                std::io::Write::write_all(&mut writer, answer).expect("answer reader");
+                drop(writer);
+                // Let the reader see the end before the next open.
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+
+        let report = update(&root, &cache);
+
+        assert!(report.published);
+        let mut found = bodies(&report.entries);
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            ["Memory from the pipe.", "Memory that arrives meanwhile."]
+        );
+        assert_eq!(
+            report.warnings,
+            Vec::new(),
+            "a warning of a repeated round is out of date"
+        );
+    }
+
+    #[test]
+    fn note_is_added_once() {
+        let root = temp_dir("add-note-twice");
+        let cache = temp_dir("add-note-twice-cache");
+        let written = write_numbered(&root, 1, "Memory.");
+        update(&root, &cache);
+        let entries = add(&rebuild_input(&root, &cache), &written).expect("note is in the index");
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn note_is_not_added_without_an_index_or_while_another_writes_it() {
+        let root = temp_dir("add-note-none");
+        let cache = temp_dir("add-note-none-cache");
+        let written = write_numbered(&root, 1, "Memory.");
+        assert_eq!(
+            add(&rebuild_input(&root, &cache), &written),
+            None,
+            "no index"
+        );
+        update(&root, &cache);
+        let new = write_numbered(&root, 2, "New memory.");
+        let _lock = try_rebuild_lock(&cache, "personal", &root)
+            .expect("lock")
+            .expect("free lock");
+        let started = Instant::now();
+        assert_eq!(add(&rebuild_input(&root, &cache), &new), None, "locked");
+        assert!(started.elapsed() < Duration::from_secs(10), "bounded wait");
     }
 }

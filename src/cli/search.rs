@@ -1,17 +1,30 @@
 //! Search CLI arguments, output models, and backend adapters.
 
 use crate::{
-    CliContext, StoreAccess, load_config, read_store_manifest, rebuild_store_index,
-    resolve_agent_id, resolve_project_id, resolve_store,
+    CliContext, StoreAccess, hook_options, load_config, read_store_manifest, resolve_agent_id,
+    resolve_project_id, resolve_store,
 };
 use anyhow::Result;
 use clap::Args;
 use hive_memory::config::Config;
-use hive_memory::{config, entity, event, index, note, outbox, retrieval, search};
+use hive_memory::{
+    config, entity, event, index, note, outbox, path as memory_path, refresh_state, retrieval,
+    search,
+};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime};
 use time::OffsetDateTime;
+
+use super::hook::{BackgroundRefreshTarget, IndexLock, maybe_spawn_background_refresh};
+
+/// How long a search reads new and changed files before it answers.
+const READ_BUDGET: Duration = Duration::from_secs(3);
+
+/// How long a search waits for a store that does not answer at all.
+const STORE_WAIT: Duration = Duration::from_secs(5);
 
 /// Arguments for `hm search`.
 #[derive(Debug, Args)]
@@ -61,7 +74,7 @@ impl SearchArgs {
 
 pub(crate) fn run(args: SearchArgs, context: CliContext) -> Result<()> {
     let config = load_config(context.config_path.as_deref())?;
-    let agent_id = resolve_agent_id(context.as_agent);
+    let agent_id = resolve_agent_id(context.as_agent.clone());
     let project_id = resolve_project_id(args.project_id, args.project.as_deref())?;
     if args.project_only && project_id.is_none() {
         anyhow::bail!("--project-only requires --project or --project-id");
@@ -74,8 +87,9 @@ pub(crate) fn run(args: SearchArgs, context: CliContext) -> Result<()> {
         StoreAccess::Read,
     )?;
     let store_config = &config.stores[resolved_store.name.as_str()];
-    let manifest = read_store_manifest(&config, &resolved_store.name, store_config)?;
-    let report = rebuild_store_index(&config, &resolved_store.name)?;
+    let started = Instant::now();
+    let LoadedStore { report, store_id } = load_store_in_time(&config, &resolved_store.name)?;
+    let behind = store_id.is_none() || report.unread > 0;
     let since = args.since.as_deref().map(search_since_cutoff).transpose()?;
 
     let scopes = if args.scope.is_empty() {
@@ -93,7 +107,7 @@ pub(crate) fn run(args: SearchArgs, context: CliContext) -> Result<()> {
     let supplement = load_outbox_supplement(
         &config,
         &resolved_store.name,
-        &store_config.root,
+        &report.projection.entity_registry,
         &report.entries,
     )?;
     // An empty supplement keeps the exact pre-outbox entry slices so search
@@ -134,15 +148,57 @@ pub(crate) fn run(args: SearchArgs, context: CliContext) -> Result<()> {
         project_id: project_id.as_deref(),
         limit: args.limit,
     };
-    let report = run_search_backend(
-        &config,
-        &resolved_store.name,
-        &store_config.root,
-        search_input,
-        args.project_only,
-    )?;
-    let hits = report.hits;
-    for warning in &report.warnings {
+    let local_search = |input| {
+        search_projection(
+            &config,
+            &resolved_store.name,
+            &report,
+            input,
+            args.project_only,
+            args.project_only || since.is_some(),
+        )
+    };
+    let (store_id, found) = match store_id {
+        Some(store_id) => {
+            let left = STORE_WAIT.saturating_sub(started.elapsed());
+            let found = match search_store_in_time(
+                &config,
+                &resolved_store.name,
+                &search_input,
+                args.project_only,
+                left,
+            )? {
+                Some(found) => found,
+                None => {
+                    eprintln!(
+                        "warning: {}: reading the curated files took too long; this search used their copies in the local index",
+                        store_config.root.display()
+                    );
+                    local_search(search_input)?
+                }
+            };
+            (store_id, found)
+        }
+        // The store hangs: nothing from here on may touch it.
+        None => {
+            let known = crate::known_store_identity(&config, &resolved_store.name, store_config)?;
+            let found = local_search(search_input)?;
+            (known.unwrap_or_default(), found)
+        }
+    };
+    if behind {
+        // After the search, which needs the index lock itself. The refresh waits
+        // for it: a thread left behind keeps it until this process exits.
+        maybe_spawn_background_refresh(
+            &config,
+            &context,
+            BackgroundRefreshTarget::One(resolved_store.name.clone()),
+            None,
+            IndexLock::Wait,
+        );
+    }
+    let hits = found.hits;
+    for warning in &found.warnings {
         eprintln!("warning: {warning}");
     }
     for warning in &supplement.warnings {
@@ -155,7 +211,7 @@ pub(crate) fn run(args: SearchArgs, context: CliContext) -> Result<()> {
             .map(|hit| {
                 search_json_hit(
                     &resolved_store.name,
-                    &manifest.store.id,
+                    &store_id,
                     hit,
                     args.explain,
                     supplement.pending_ids.contains(hit.entry.id.as_str()),
@@ -196,6 +252,223 @@ pub(crate) fn run(args: SearchArgs, context: CliContext) -> Result<()> {
     Ok(())
 }
 
+/// What a search needs from a store.
+struct LoadedStore {
+    report: index::LoadIndexReport,
+    /// Id from the store's manifest. `None` when the store did not answer and
+    /// `report` is the last local index.
+    store_id: Option<String>,
+}
+
+/// Check the store, bring its index up to date, and load it, but never wait
+/// long for the store.
+///
+/// A store on a cloud mount can take minutes to read. The search then answers
+/// from what is local and says what may be missing.
+fn load_store_in_time(config: &Config, store_name: &str) -> Result<LoadedStore> {
+    let deadline = Instant::now() + READ_BUDGET;
+    let (sender, receiver) = mpsc::channel();
+    // A system call on a hanging mount cannot be cancelled, so the store is
+    // read on a thread that may be left behind. All it publishes is atomic.
+    {
+        let (config, name) = (config.clone(), store_name.to_owned());
+        std::thread::spawn(move || {
+            // The search may have gone on without this answer.
+            let _ = sender.send(load_store(&config, &name, deadline));
+        });
+    }
+    let loaded = match receiver.recv_timeout(STORE_WAIT) {
+        Ok(loaded) => loaded?,
+        Err(mpsc::RecvTimeoutError::Timeout) => load_local_index(config, store_name)?,
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            anyhow::bail!("reading the index of store {store_name} failed unexpectedly")
+        }
+    };
+    for warning in &loaded.report.warnings {
+        eprintln!("warning: {}: {}", warning.path.display(), warning.message);
+    }
+    Ok(loaded)
+}
+
+fn load_store(config: &Config, store_name: &str, deadline: Instant) -> Result<LoadedStore> {
+    let store = &config.stores[store_name];
+    let manifest = read_store_manifest(config, store_name, store)?;
+    let report = index::load_or_update_index(
+        index::LoadIndexInput {
+            store_name,
+            store_root: &store.root,
+            cache_dir: &config.cache_dir,
+            options: hook_options(config),
+            path_case: memory_path::resolve_case(&config.storage.case_sensitive, &store.root),
+        },
+        Some(deadline),
+    )?;
+    // This search may have brought what an unfinished refresh left over.
+    if report.projection.complete && report.warnings.is_empty() {
+        let key = index::store_cache_key(store_name, &store.root);
+        // Under the lock, so that it is not the note of a refresh that runs.
+        if refresh_state::load(&config.state_dir, &key).is_some()
+            && let Ok(Some(_lock)) =
+                index::try_rebuild_lock(&config.cache_dir, store_name, &store.root)
+        {
+            refresh_state::finish(&config.state_dir, &key);
+        }
+    }
+    Ok(LoadedStore {
+        report,
+        store_id: Some(manifest.store.id),
+    })
+}
+
+/// Search the index together with the store's curated files, unless that takes
+/// longer than `wait`. `None` then.
+fn search_store_in_time(
+    config: &Config,
+    store_name: &str,
+    input: &search::SearchInput<'_>,
+    project_only: bool,
+    wait: Duration,
+) -> Result<Option<search::SearchReport>> {
+    let (sender, receiver) = mpsc::channel();
+    // On a thread that may be left behind, as in `load_store_in_time`.
+    {
+        let (config, name) = (config.clone(), store_name.to_owned());
+        let (root, entries) = (input.store_root.to_owned(), input.entries.to_vec());
+        let (query, limit) = (input.query.to_owned(), input.limit);
+        let (scopes, sources) = (input.scopes.to_vec(), input.sources.to_vec());
+        let include_inbox = input.include_inbox;
+        let agent_id = input.agent_id.map(str::to_owned);
+        let project_id = input.project_id.map(str::to_owned);
+        std::thread::spawn(move || {
+            let input = search::SearchInput {
+                store_root: &root,
+                entries: &entries,
+                query: &query,
+                scopes: &scopes,
+                sources: &sources,
+                include_inbox,
+                agent_id: agent_id.as_deref(),
+                project_id: project_id.as_deref(),
+                limit,
+            };
+            // The search may have gone on without this answer.
+            let _ = sender.send(run_search_backend(
+                &config,
+                &name,
+                &root,
+                input,
+                project_only,
+            ));
+        });
+    }
+    match receiver.recv_timeout(wait) {
+        Ok(found) => found.map(Some),
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            anyhow::bail!("searching store {store_name} failed unexpectedly")
+        }
+    }
+}
+
+/// The index as it was last written, with a warning that says so.
+fn load_local_index(config: &Config, store_name: &str) -> Result<LoadedStore> {
+    let root = &config.stores[store_name].root;
+    let waited = STORE_WAIT.as_secs();
+    let Some(mut report) = super::hook::load_cached_store_index(config, store_name)? else {
+        anyhow::bail!(
+            "store {store_name} did not answer within {waited} seconds and has no local index yet"
+        );
+    };
+    // Not the time of the index file: this machine's own writes renew that.
+    let key = index::store_cache_key(store_name, root);
+    let checked = refresh_state::success_stamp(&config.state_dir, &key)
+        .metadata()
+        .and_then(|stamp| stamp.modified())
+        .ok()
+        .and_then(|checked| SystemTime::now().duration_since(checked).ok())
+        .map_or_else(String::new, |age| {
+            format!(", last refreshed {} ago,", display_age(age))
+        });
+    report.warnings.push(index::IndexWarning {
+        path: root.clone(),
+        message: format!(
+            "the store did not answer within {waited} seconds; this search used the local index{checked} and can miss newer memories"
+        ),
+    });
+    Ok(LoadedStore {
+        report,
+        store_id: None,
+    })
+}
+
+/// Search only what the local index holds, without touching the store.
+///
+/// `filtered` says whether `input` lacks rows of the index.
+fn search_projection(
+    config: &Config,
+    store_name: &str,
+    report: &index::LoadIndexReport,
+    input: search::SearchInput<'_>,
+    project_only: bool,
+    filtered: bool,
+) -> Result<search::SearchReport> {
+    let aliases = &report.projection.project_aliases;
+    let registry = &report.projection.entity_registry;
+    // `input` has the rows left after `--since`; curated files carry no time.
+    let curated = report
+        .projection
+        .entries
+        .iter()
+        .filter(|entry| entry.id.starts_with("curated:"));
+    let mut entries = input
+        .entries
+        .iter()
+        .chain(curated)
+        .cloned()
+        .collect::<Vec<_>>();
+    if project_only {
+        search::retain_project_entries(&mut entries, input.project_id, aliases);
+    }
+    let input = search::SearchInput {
+        entries: &entries,
+        ..input
+    };
+    // The full-text path looks hits up in the whole index, which would bring back
+    // what a filter took out.
+    let full_text = if filtered {
+        None
+    } else {
+        let indexed = &report.entries;
+        tantivy_search_local_if_fresh(
+            config,
+            store_name,
+            indexed,
+            input.clone(),
+            registry,
+            aliases,
+        )
+    };
+    let hits = match full_text {
+        Some(hits) => hits,
+        None => search::search_local_index(input, registry, aliases)?,
+    };
+    Ok(search::SearchReport {
+        hits,
+        warnings: Vec::new(),
+    })
+}
+
+/// An age in its largest whole unit, for example `41m`.
+fn display_age(age: Duration) -> String {
+    let secs = age.as_secs();
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3_600 => format!("{}m", secs / 60),
+        3_600..86_400 => format!("{}h", secs / 3_600),
+        _ => format!("{}d", secs / 86_400),
+    }
+}
+
 /// Pending outbox entries merged into one search invocation.
 struct OutboxSupplement {
     /// Synthetic index entries built from queued payloads.
@@ -217,7 +490,7 @@ struct OutboxSupplement {
 fn load_outbox_supplement(
     config: &Config,
     store_name: &str,
-    store_root: &Path,
+    registry: &entity::EntityRegistry,
     canonical_entries: &[index::IndexEntry],
 ) -> Result<OutboxSupplement> {
     let mut supplement = OutboxSupplement {
@@ -252,11 +525,6 @@ fn load_outbox_supplement(
     if listed.items.is_empty() {
         return Ok(supplement);
     }
-    // Reported verbatim so a broken registry fails exactly as the search below
-    // would: search maps the same load to `SearchError::EntityRegistry`, whose
-    // display is the bare registry message.
-    let registry = entity::EntityRegistry::load_for_store(store_root)
-        .map_err(|err| anyhow::anyhow!(err.to_string()))?;
     let canonical_ids: BTreeSet<&str> = canonical_entries
         .iter()
         .map(|entry| entry.id.as_str())
@@ -319,7 +587,7 @@ fn load_outbox_supplement(
             &item.meta.final_note_path,
             item.meta.final_event_path.as_deref(),
             parsed_event.as_ref(),
-            &registry,
+            registry,
         );
         if canonical_ids.contains(entry.id.as_str()) {
             continue;

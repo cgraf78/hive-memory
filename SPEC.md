@@ -743,6 +743,18 @@ Local triage index:
   rewrite delivered by mtime-preserving cloud sync invalidates it even when no
   directory mtime moves. File contents are never read for freshness; an edit
   that keeps both the old size and the old mtime needs `hm refresh`.
+- An update reads only notes and events that are new or changed by that rule,
+  newest first, and the few curated files. The header records for every row the
+  identity of its note and event; all other rows are taken over unread. On a
+  cloud mount, where an uncached file costs a download, this decides between
+  seconds and many minutes. Only an explicit `hm refresh` reads everything.
+- `hm remember` and `hm note` add their own record to the published index, and
+  to the full-text index, without walking the store. When another process
+  writes the index for longer than a second, or the cache cannot be written,
+  they silently leave that to the next refresh.
+- An update with a deadline publishes what it has read when time is up. Such an
+  index says so (`complete = false` and a warning with the number of unread
+  records), never counts as fresh, and the next update reads the rest.
 - NOT full-text search — search still reads matched lines from the underlying
   files. The index exists to make `hm context` and filter operations fast.
 - Always rebuildable from canonical files. Deletion is harmless.
@@ -1935,6 +1947,8 @@ Checks (all surfaces at default verbosity unless noted):
 - secret-sensitivity store has a cloud-synced root (refused at config load;
   a doctor re-check of symlinks and mount points is DEFERRED).
 - agent-private notes lack an explicit `audience`.
+- an index refresh failed or was stopped and none has succeeded since; the
+  warning names the reason, the number of attempts, and since when.
 - `fsync` policy + filesystem combination: warns when `fsync = "required"`
   is set on a known FUSE/cloud-drive mount where parent-dir fsync is a no-op.
 
@@ -2215,12 +2229,23 @@ How v1 hits the budget:
   index and the receipts are done, it publishes the outbox items of its store,
   then those of other stores, each store for a limited time, and indexes what it
   published. An item that cannot be published stays queued.
-  Periodic no-write refreshes validate a fresh projection without reparsing all
-  notes; explicit and receipt-driven refreshes retain the full canonical parse.
+  Periodic no-write refreshes validate a fresh projection without reading any
+  note; receipt-driven ones read new and changed files. Both stop reading after
+  240 seconds and publish what they have. Explicit refreshes retain the full
+  canonical parse.
   No-op refreshes preserve the existing generation and rendered-cache validity.
   Receipt-triggered attempts are keyed by session and receipt cursor: repeated
   tool hooks cannot spawn duplicate children during the 300-second watchdog
   window, while a newly advanced cursor launches immediately.
+- a refresh that holds the index lock leaves a note in
+  `state_dir/background-refresh/<store-key>.unfinished.json` before it touches
+  the store, and removes it when the index misses nothing, so that one that
+  failed or was stopped is visible to `hm doctor`.
+- `hm search` reads new and changed files for at most 3 seconds and waits at
+  most 5 seconds in all for a store that does not answer, its curated files
+  included. It then searches what is local, warns on stderr that newer records
+  can be missing, and starts a detached refresh. Without any local index it
+  fails after the same wait.
 - prompt BM25 uses the remembered/raw corpus and is unioned with the complete
   deterministic lexical/alias stream, including curated projection entries,
   without reopening canonical files. Candidate generation remains broad across
@@ -2735,6 +2760,9 @@ Test categories per module:
 - `hm refresh` skips expensive work when hook/session write receipts have not
   advanced.
 - `hm refresh --force` runs maintenance even without unrefreshed receipts.
+- An index update reads no unchanged file, agrees with a full rebuild, and
+  resumes after its deadline.
+- A written record is in both indexes before `hm remember` returns.
 - `hm refresh` reports coalesced success when a hook refresh lock is already
   active for the same session.
 - Unbound items never auto-flush; require `--bind`.
