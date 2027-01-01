@@ -453,7 +453,7 @@ publish them in the background once the store is reachable again. Without hooks,
 or to see why an item stays queued, run it yourself:
 
 ```sh
-hm refresh                              # rebuild local indexes/state
+hm refresh                              # read everything again, rebuild local state
 hm flush                                # publish queued writes
 hm flush --bind <outbox-item-id> --store personal
 ```
@@ -605,9 +605,12 @@ measured on a typical Linux machine, so treat them as order-of-magnitude, not
 guarantees. Real-world conditions shift them:
 
 - A **cloud-synced store** (Google Drive, Dropbox) adds filesystem latency on
-  top of these local-disk figures.
-- The **first query after a write or change** rebuilds the local index before it
-  is warm; the figures above are warm-index numbers.
+  top of these local-disk figures. `hm search` waits a few seconds at most for
+  new files; after that it answers from the local index and says what can be
+  missing.
+- The **first query after another machine's write** reads the new files into the
+  local index before it is warm; the figures above are warm-index numbers. Your
+  own writes are in the index at once.
 - An **external `hm` launcher** (such as the dotfiles wrapper above) adds
   roughly 10ms of shell startup that the raw core binary does not.
 - Writes are append-only single files (fast, no global lock) and the entire

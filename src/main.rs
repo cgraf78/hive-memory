@@ -1037,7 +1037,34 @@ fn run_write_memory(
         project_id,
         &outcome.id,
     );
+    if outcome.outbox_path.is_none() {
+        index_written_memory(&config, &resolved_store.name, &outcome);
+    }
     Ok(())
+}
+
+/// Make a memory that was just written searchable on this machine.
+///
+/// The memory is safe in the store already and the caller has its id, so a
+/// failure is not reported: the next refresh finds the memory anyway. An agent's
+/// sandbox may forbid to write the cache at all, which is no fault of this write.
+fn index_written_memory(config: &Config, store_name: &str, written: &MemoryWriteOutcome) {
+    let store_root = &config.stores[store_name].root;
+    let added = index::add_written_note(
+        &index::RebuildIndexInput {
+            store_name,
+            store_root,
+            cache_dir: &config.cache_dir,
+            options: hook_options(config),
+            path_case: memory_path::resolve_case(&config.storage.case_sensitive, store_root),
+        },
+        &written.note_path,
+        written.event_path.as_deref(),
+    );
+    // `added` holds the lock of the index until both are written.
+    if let Ok(Some(added)) = added {
+        cli::search::refresh_tantivy_index(config, store_name, store_root, &added.entries);
+    }
 }
 
 struct MemoryWriteFields {

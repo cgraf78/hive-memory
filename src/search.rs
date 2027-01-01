@@ -743,6 +743,17 @@ fn project_allowed(
     entry.scope == "project" && project_matches(entry, project_ids)
 }
 
+/// Keep what a project-only search may return, by the project aliases of the
+/// local projection instead of those in the store.
+pub fn retain_project_entries(
+    entries: &mut Vec<IndexEntry>,
+    project_id: Option<&str>,
+    project_aliases: &BTreeMap<String, String>,
+) {
+    let project_ids = project_id.map(|id| local_project_family_ids(id, project_aliases));
+    entries.retain(|entry| project_allowed(entry, project_ids.as_ref(), true));
+}
+
 fn project_matches(entry: &IndexEntry, project_ids: &BTreeSet<String>) -> bool {
     entry
         .project_id

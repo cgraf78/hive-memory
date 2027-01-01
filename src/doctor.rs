@@ -6,8 +6,8 @@
 //! relies on them?
 
 use crate::{
-    classify, config, event, hash, index, note, outbox, path as memory_path, project, retrieval,
-    secret, store, supersession, write,
+    classify, config, event, hash, index, note, outbox, path as memory_path, project,
+    refresh_state, retrieval, secret, store, supersession, write,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -601,6 +601,7 @@ pub fn run(input: DoctorInput<'_>) -> DoctorReport {
     check_agent_policies(input.config, &mut checks);
     check_outbox(input.config, &mut checks);
     check_classifier(input.config, &mut checks);
+    check_index_refresh(input.config, &mut checks);
     check_search_index(input.config, &mut checks);
     // Secret scanning is deliberately kept off the quick path. Hooks and
     // update-time health checks need cheap structural validation, while this
@@ -2705,6 +2706,63 @@ fn search_index_health(dir: &Path) -> SearchIndexHealth {
         Ok(Some(_)) => SearchIndexHealth::Healthy,
         Ok(None) => SearchIndexHealth::Incompatible,
         Err(_) => SearchIndexHealth::Unreadable,
+    }
+}
+
+/// Report index refreshes that did not finish. Detached refreshes have no other
+/// place to say so. Reads local state only.
+fn check_index_refresh(config: &config::Config, checks: &mut Vec<DoctorCheck>) {
+    for (name, store) in &config.stores {
+        let id = format!("index-refresh.{name}");
+        let key = index::store_cache_key(name, &store.root);
+        let Some(unfinished) = refresh_state::load(&config.state_dir, &key) else {
+            checks.push(pass(
+                id,
+                format!("no unfinished index refresh for store {name}"),
+                Vec::new(),
+            ));
+            continue;
+        };
+        // A refresh holds the index lock for as long as it runs.
+        let running = unfinished.reason.is_none()
+            && matches!(
+                index::try_rebuild_lock(&config.cache_dir, name, &store.root),
+                Ok(None)
+            );
+        if !running && refresh_state::load(&config.state_dir, &key).is_none() {
+            checks.push(pass(
+                id,
+                format!("index refresh for store {name} has just finished"),
+                Vec::new(),
+            ));
+            continue;
+        }
+        if running && unfinished.attempts == 1 {
+            checks.push(pass(
+                id,
+                format!(
+                    "index refresh for store {name} is running since {}",
+                    unfinished.since
+                ),
+                Vec::new(),
+            ));
+            continue;
+        }
+        let reason = match unfinished.reason {
+            Some(reason) => reason,
+            None if running => "another one is running".to_owned(),
+            None => "it was stopped before it finished".to_owned(),
+        };
+        checks.push(warn(
+            id,
+            format!(
+                "index of store {name} can miss memories since {} ({} refresh{} did not finish, last: {reason})",
+                unfinished.since,
+                unfinished.attempts,
+                if unfinished.attempts == 1 { "" } else { "es" },
+            ),
+            vec![store.root.display().to_string()],
+        ));
     }
 }
 

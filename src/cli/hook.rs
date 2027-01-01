@@ -303,7 +303,7 @@ fn run_session_start(args: HookContextArgs, mut context: CliContext) -> Result<(
         tracker.apply_now(update);
     }
     if schedule_refresh {
-        maybe_spawn_background_refresh(&config, &context, refresh_target, None);
+        maybe_spawn_background_refresh(&config, &context, refresh_target, None, IndexLock::Skip);
     }
 
     Ok(())
@@ -612,23 +612,33 @@ impl<'a> DeliveryTracker<'a> {
     }
 }
 
+/// What a detached refresh does while another process writes the index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum IndexLock {
+    /// Leave the work to that process, unless receipts ask for more.
+    Skip,
+    /// Wait for it: the caller itself may hold the lock until it exits.
+    Wait,
+}
+
+#[derive(Debug)]
+pub(super) enum BackgroundRefreshTarget {
+    One(String),
+    All,
+}
+
 /// Refresh the local projection after returning stale-while-revalidate data.
 ///
 /// Lifecycle hooks use this path automatically so a long-lived session sees
 /// other writers without paying canonical I/O in the foreground. The child is
 /// detached, periodic attempts are rate-limited, and a repeated receipt cursor
 /// is suppressed through the watchdog window. A new cursor launches immediately.
-#[derive(Debug)]
-enum BackgroundRefreshTarget {
-    One(String),
-    All,
-}
-
-fn maybe_spawn_background_refresh(
+pub(super) fn maybe_spawn_background_refresh(
     config: &Config,
     context: &CliContext,
     target: BackgroundRefreshTarget,
     receipt_request: Option<(&str, usize)>,
+    index_lock: IndexLock,
 ) {
     let refresh_key = match &target {
         BackgroundRefreshTarget::One(store_name) => config
@@ -658,7 +668,7 @@ fn maybe_spawn_background_refresh(
         None => (
             config
                 .state_dir
-                .join("background-refresh")
+                .join(hive_memory::refresh_state::REFRESH_DIR)
                 .join(format!("{refresh_key}.last-attempt")),
             std::time::Duration::from_secs(60),
             Vec::new(),
@@ -700,6 +710,7 @@ fn maybe_spawn_background_refresh(
         .arg("refresh")
         .arg("--quiet")
         .arg("--background")
+        .args((index_lock == IndexLock::Wait).then_some("--wait-for-index"))
         .env(hive_memory::hook::HOOK_ACTIVE_ENV, "1")
         .env_remove("HIVE_MEMORY_BACKGROUND_REFRESH")
         .stdin(std::process::Stdio::null())
@@ -858,6 +869,7 @@ fn run_prompt_submit(args: HookPromptSubmitArgs, context: CliContext) -> Result<
         &context,
         BackgroundRefreshTarget::One(refresh_store.unwrap_or(periodic_refresh_store)),
         None,
+        IndexLock::Skip,
     );
     log_recall_cutoff(&config, &context, prepared, args.text, sent);
 
@@ -957,7 +969,7 @@ fn run_tool_complete(args: HookToolCompleteArgs, context: CliContext) -> Result<
     };
     emit_hook_response(&response, args.json)?;
     if let Some(target) = refresh_target {
-        maybe_spawn_background_refresh(&config, &context, target, refresh_request);
+        maybe_spawn_background_refresh(&config, &context, target, refresh_request, IndexLock::Skip);
     }
 
     Ok(())
