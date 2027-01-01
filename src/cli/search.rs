@@ -14,7 +14,7 @@ use hive_memory::{
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 use time::OffsetDateTime;
 
@@ -88,7 +88,13 @@ pub(crate) fn run(args: SearchArgs, context: CliContext) -> Result<()> {
     )?;
     let store_config = &config.stores[resolved_store.name.as_str()];
     let started = Instant::now();
-    let LoadedStore { report, store_id } = load_store_in_time(&config, &resolved_store.name)?;
+    let LoadedStore {
+        mut report,
+        store_id,
+    } = load_store_in_time(&config, &resolved_store.name)?;
+    // Shared with the thread that searches the store: a copy of all rows would
+    // be a noticeable part of a warm search.
+    let indexed = Arc::new(std::mem::take(&mut report.entries));
     let behind = store_id.is_none() || report.unread > 0;
     let since = args.since.as_deref().map(search_since_cutoff).transpose()?;
 
@@ -108,38 +114,27 @@ pub(crate) fn run(args: SearchArgs, context: CliContext) -> Result<()> {
         &config,
         &resolved_store.name,
         &report.projection.entity_registry,
-        &report.entries,
+        &indexed,
     )?;
     // An empty supplement keeps the exact pre-outbox entry slices so search
     // output stays byte-identical while no payload is queued for this store.
-    let combined_entries;
-    let base_entries: &[index::IndexEntry] = if supplement.entries.is_empty() {
-        report.entries.as_slice()
-    } else {
-        combined_entries = report
-            .entries
-            .iter()
-            .cloned()
-            .chain(supplement.entries.iter().cloned())
-            .collect::<Vec<_>>();
-        combined_entries.as_slice()
-    };
-
-    let filtered_entries;
-    let entries = if let Some(cutoff) = since {
-        filtered_entries = base_entries
-            .iter()
-            .filter(|entry| entry_created_at_is_since(entry, cutoff))
-            .cloned()
-            .collect::<Vec<_>>();
-        filtered_entries.as_slice()
-    } else {
-        base_entries
-    };
+    let mut entries = Arc::clone(&indexed);
+    if !supplement.entries.is_empty() {
+        Arc::make_mut(&mut entries).extend(supplement.entries.iter().cloned());
+    }
+    if let Some(cutoff) = since {
+        entries = Arc::new(
+            entries
+                .iter()
+                .filter(|entry| entry_created_at_is_since(entry, cutoff))
+                .cloned()
+                .collect(),
+        );
+    }
 
     let search_input = search::SearchInput {
         store_root: &store_config.root,
-        entries,
+        entries: &entries,
         query: &args.query,
         scopes: &scopes,
         sources: &sources,
@@ -152,7 +147,8 @@ pub(crate) fn run(args: SearchArgs, context: CliContext) -> Result<()> {
         search_projection(
             &config,
             &resolved_store.name,
-            &report,
+            &report.projection,
+            &indexed,
             input,
             args.project_only,
             args.project_only || since.is_some(),
@@ -165,6 +161,7 @@ pub(crate) fn run(args: SearchArgs, context: CliContext) -> Result<()> {
                 &config,
                 &resolved_store.name,
                 &search_input,
+                Arc::clone(&entries),
                 args.project_only,
                 left,
             )? {
@@ -320,12 +317,13 @@ fn load_store(config: &Config, store_name: &str, deadline: Instant) -> Result<Lo
     })
 }
 
-/// Search the index together with the store's curated files, unless that takes
-/// longer than `wait`. `None` then.
+/// Search `entries` together with the store's curated files, unless that takes
+/// longer than `wait`. `None` then. The rest of the search is as in `input`.
 fn search_store_in_time(
     config: &Config,
     store_name: &str,
     input: &search::SearchInput<'_>,
+    entries: Arc<Vec<index::IndexEntry>>,
     project_only: bool,
     wait: Duration,
 ) -> Result<Option<search::SearchReport>> {
@@ -333,8 +331,8 @@ fn search_store_in_time(
     // On a thread that may be left behind, as in `load_store_in_time`.
     {
         let (config, name) = (config.clone(), store_name.to_owned());
-        let (root, entries) = (input.store_root.to_owned(), input.entries.to_vec());
-        let (query, limit) = (input.query.to_owned(), input.limit);
+        let (root, query) = (input.store_root.to_owned(), input.query.to_owned());
+        let limit = input.limit;
         let (scopes, sources) = (input.scopes.to_vec(), input.sources.to_vec());
         let include_inbox = input.include_inbox;
         let agent_id = input.agent_id.map(str::to_owned);
@@ -407,16 +405,16 @@ fn load_local_index(config: &Config, store_name: &str) -> Result<LoadedStore> {
 fn search_projection(
     config: &Config,
     store_name: &str,
-    report: &index::LoadIndexReport,
+    projection: &index::LocalIndexProjection,
+    indexed: &[index::IndexEntry],
     input: search::SearchInput<'_>,
     project_only: bool,
     filtered: bool,
 ) -> Result<search::SearchReport> {
-    let aliases = &report.projection.project_aliases;
-    let registry = &report.projection.entity_registry;
+    let aliases = &projection.project_aliases;
+    let registry = &projection.entity_registry;
     // `input` has the rows left after `--since`; curated files carry no time.
-    let curated = report
-        .projection
+    let curated = projection
         .entries
         .iter()
         .filter(|entry| entry.id.starts_with("curated:"));
@@ -438,7 +436,6 @@ fn search_projection(
     let full_text = if filtered {
         None
     } else {
-        let indexed = &report.entries;
         tantivy_search_local_if_fresh(
             config,
             store_name,

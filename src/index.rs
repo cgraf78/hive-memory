@@ -495,7 +495,7 @@ fn lock_path_matches_file(_file: &File, _path: &Path) -> std::io::Result<bool> {
 ///
 /// Only new and changed files are read (see [`update_index`]).
 pub fn load_or_rebuild_index(input: LoadIndexInput<'_>) -> Result<LoadIndexReport, IndexError> {
-    load_or_update_index(input, None)
+    load_index(&input, None, load_fresh_index)
 }
 
 /// [`load_or_rebuild_index`] that stops reading files at `deadline`.
@@ -503,11 +503,22 @@ pub fn load_or_rebuild_index(input: LoadIndexInput<'_>) -> Result<LoadIndexRepor
 /// What was read until then is published and returned, with a warning that says
 /// how much is missing. The walk over the store is not bounded: a caller that
 /// must not wait for a hanging mount runs this on a thread of its own.
+///
+/// When the index was fresh, the projection holds only the curated entries:
+/// a second copy of all rows would be a noticeable part of a warm search.
 pub fn load_or_update_index(
     input: LoadIndexInput<'_>,
     deadline: Option<Instant>,
 ) -> Result<LoadIndexReport, IndexError> {
-    if let Some(report) = load_fresh_index(&input)? {
+    load_index(&input, deadline, load_fresh_rows)
+}
+
+fn load_index(
+    input: &LoadIndexInput<'_>,
+    deadline: Option<Instant>,
+    load_fresh: fn(&LoadIndexInput<'_>) -> Result<Option<LoadIndexReport>, IndexError>,
+) -> Result<LoadIndexReport, IndexError> {
+    if let Some(report) = load_fresh(input)? {
         return Ok(report);
     }
 
@@ -519,7 +530,7 @@ pub fn load_or_update_index(
             None => {
                 contended = true;
                 if started.elapsed() >= std::time::Duration::from_secs(1) {
-                    if let Some(mut report) = load_cached_index(&input)? {
+                    if let Some(mut report) = load_cached_index(input)? {
                         report.warnings.push(IndexWarning {
                             path: report.path.clone(),
                             message: "served the previous local generation after waiting one second for an index rebuild"
@@ -538,7 +549,7 @@ pub fn load_or_update_index(
     // The previous owner may have published while we waited. Validate once
     // after acquiring the cheap local lock; never repeatedly rescan a cloud
     // tree inside the contention loop.
-    if contended && let Some(report) = load_fresh_index(&input)? {
+    if contended && let Some(report) = load_fresh(input)? {
         return Ok(report);
     }
 
@@ -547,7 +558,7 @@ pub fn load_or_update_index(
             store_name: input.store_name,
             store_root: input.store_root,
             cache_dir: input.cache_dir,
-            options: input.options,
+            options: input.options.clone(),
             path_case: input.path_case,
         },
         deadline,
@@ -569,11 +580,18 @@ pub fn load_or_update_index(
 /// to degrade on a cache miss instead of turning a latency-sensitive boundary
 /// into a full store scan.
 pub fn load_fresh_index(input: &LoadIndexInput<'_>) -> Result<Option<LoadIndexReport>, IndexError> {
+    Ok(load_fresh_rows(input)?.map(|report| LoadIndexReport {
+        projection: hydrate_local_projection(report.projection, &report.entries),
+        ..report
+    }))
+}
+
+/// [`load_fresh_index`] with only the curated entries in the projection.
+fn load_fresh_rows(input: &LoadIndexInput<'_>) -> Result<Option<LoadIndexReport>, IndexError> {
     let path = scoped_index_path(input.cache_dir, input.store_name, input.store_root);
     if let Some((header, entries)) = read_fresh_generation(&path, input.store_root)? {
         let reusable = header_rows_identified(&header, &entries);
-        let projection =
-            hydrate_local_projection(header.projection.expect("checked projection"), &entries);
+        let projection = header.projection.expect("checked projection");
         let warnings = incomplete_projection_warnings(&path, &projection);
         return Ok(Some(LoadIndexReport {
             path,
