@@ -30,6 +30,7 @@ pub mod project;
 pub mod recall_cutoff;
 pub mod reconcile;
 pub mod refresh_state;
+pub mod released;
 pub mod retrieval;
 pub mod search;
 pub mod secret;

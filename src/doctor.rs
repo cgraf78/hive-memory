@@ -5,16 +5,21 @@
 //! the configured stores and local project bindings be trusted before an agent
 //! relies on them?
 
+mod contents;
+
 use crate::{
     classify, config, event, hash, index, note, outbox, path as memory_path, project,
-    refresh_state, retrieval, secret, store, supersession, write,
+    refresh_state, released, retrieval, secret, store, supersession, write,
 };
+use contents::{COVERAGE_ID, EventContents, EventInventory, ReadPlan, StoreContents};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 use time::format_description::well_known::Rfc3339;
 use time::{Date, Month, OffsetDateTime};
 
@@ -22,33 +27,39 @@ const STALE_TEMP_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const OLD_OUTBOX_ITEM_DAYS: i64 = 7;
 const ASSIGNMENT_REVIEW_STATE: &str = "doctor/secret-assignment-reviews";
 
+/// How long a full doctor opens files. What is left then is not checked, and
+/// the next run goes on from there.
+const READ_BUDGET: Duration = Duration::from_secs(30);
+/// How long the readers wait for a store that gives them no file at all, and a
+/// repair for its manifest.
+const READ_PATIENCE: Duration = Duration::from_secs(20);
+/// How long doctor waits for a store while no check ends and no file arrives.
+/// Longer than [`READ_PATIENCE`], and long enough to list a large store that the
+/// mount has forgotten.
+const STORE_PATIENCE: Duration = Duration::from_secs(60);
+
+/// What is inside the notes and events, by store alias.
 #[derive(Debug)]
 struct FullDoctorAudit {
-    notes: BTreeMap<String, NoteInventory>,
+    stores: BTreeMap<String, StoreContents>,
+    /// Where reviews of false positives are recorded, if they count.
+    reviews_root: Option<PathBuf>,
 }
 
 impl FullDoctorAudit {
-    fn load(config: &config::Config) -> Self {
-        let notes = config
-            .stores
-            .iter()
-            .map(|(name, store)| {
-                (
-                    name.clone(),
-                    load_note_inventory(
-                        &store.root.join("inbox/notes"),
-                        store.sensitivity != config::Sensitivity::Secret,
-                    ),
-                )
-            })
-            .collect();
-        Self { notes }
+    fn store(&self, store_name: &str) -> &StoreContents {
+        self.stores
+            .get(store_name)
+            .expect("audit covers every configured store")
     }
 
     fn notes(&self, store_name: &str) -> &NoteInventory {
-        self.notes
-            .get(store_name)
-            .expect("audit covers every configured store")
+        &self.store(store_name).notes
+    }
+
+    /// Say that something is in order, as far as it was looked at.
+    fn clean(&self, store_name: &str, message: String) -> String {
+        self.store(store_name).coverage.clean(message)
     }
 }
 
@@ -330,12 +341,15 @@ pub fn acknowledge_secret_assignment(
 enum NoteLoadFailure {
     Read(String),
     Parse(String),
+    /// Not opened: neither a finding nor a sign that all is well.
+    Unread,
 }
 
 impl NoteLoadFailure {
     fn message(&self) -> &str {
         match self {
             Self::Read(message) | Self::Parse(message) => message,
+            Self::Unread => "not read",
         }
     }
 }
@@ -347,6 +361,9 @@ pub struct DoctorInput<'a> {
     pub config: &'a config::Config,
     /// Run the hook/update-safe subset.
     pub quick: bool,
+    /// Open every note and event, also those that have not changed in size or
+    /// time since the index read them, and take as long as that needs.
+    pub read_all: bool,
 }
 
 /// Input for the explicit doctor repair path.
@@ -411,94 +428,6 @@ pub struct DoctorFixAction {
     pub status: DoctorFixStatus,
     /// Human diagnostic.
     pub message: String,
-}
-
-fn load_note_inventory(root: &Path, scan_secrets: bool) -> NoteInventory {
-    load_note_inventory_with(root, scan_secrets, |path| fs::read_to_string(path))
-}
-
-fn load_note_inventory_with(
-    root: &Path,
-    scan_secrets: bool,
-    mut read: impl FnMut(&Path) -> std::io::Result<String>,
-) -> NoteInventory {
-    let paths = match collect_markdown_files(root) {
-        Ok(paths) => paths,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return NoteInventory::Missing {
-                root: root.to_path_buf(),
-            };
-        }
-        Err(err) => {
-            return NoteInventory::Failed {
-                root: root.to_path_buf(),
-                message: err.to_string(),
-            };
-        }
-    };
-
-    let mut notes = Vec::with_capacity(paths.len());
-    let mut by_path = BTreeMap::new();
-    for path in paths {
-        let (strict, audience) = match read(&path) {
-            Ok(contents) => match note::parse_note(&contents) {
-                Ok(parsed) => {
-                    let audience = AudienceAudit {
-                        scope: parsed.front_matter.scope.clone(),
-                        audience_empty: parsed.front_matter.audience.is_empty(),
-                    };
-                    let secret_detectors = if scan_secrets {
-                        note_secret_detectors(&parsed.body)
-                    } else {
-                        Vec::new()
-                    };
-                    let strict = StrictNoteAudit {
-                        id: parsed.front_matter.id,
-                        created_at: parsed.front_matter.created_at,
-                        related_event_id: parsed.front_matter.related_event_id,
-                        secret_assignment_digest: secret_assignment_digest(
-                            &contents,
-                            &secret_detectors,
-                        ),
-                        secret_detectors,
-                        prompt_detectors: prompt_risk_detectors(&parsed.body),
-                    };
-                    (Ok(strict), Some(audience))
-                }
-                Err(err) => {
-                    let audience = note_front_matter_block(&contents)
-                        .ok_or_else(|| "note is missing TOML front matter".to_owned())
-                        .and_then(|front_matter| {
-                            toml::from_str::<note::NoteFrontMatter>(front_matter)
-                                .map(|front_matter| AudienceAudit {
-                                    scope: front_matter.scope,
-                                    audience_empty: front_matter.audience.is_empty(),
-                                })
-                                .map_err(|err| err.to_string())
-                        })
-                        .ok();
-                    (Err(NoteLoadFailure::Parse(err.to_string())), audience)
-                }
-            },
-            Err(err) => {
-                let message = err.to_string();
-                (Err(NoteLoadFailure::Read(message)), None)
-            }
-        };
-        let index = notes.len();
-        by_path.insert(path.clone(), index);
-        notes.push(AuditedNote {
-            path,
-            strict,
-            audience,
-        });
-    }
-
-    NoteInventory::Ready(NoteInventoryData {
-        root: root.to_path_buf(),
-        notes,
-        by_path,
-    })
 }
 
 /// Status for one doctor repair action.
@@ -575,12 +504,79 @@ pub enum DoctorStatus {
     Fail,
 }
 
+impl DoctorCheck {
+    /// Whether this says how much of a store the report is based on. Worth
+    /// showing even when nothing is wrong.
+    pub fn is_coverage(&self) -> bool {
+        self.id.starts_with("store.") && self.id.rsplit('.').next() == Some(COVERAGE_ID)
+    }
+}
+
+type Check = fn(&config::Config, &mut Vec<DoctorCheck>);
+type ContentCheck = fn(&config::Config, &FullDoctorAudit, &mut Vec<DoctorCheck>);
+
+/// Checks that touch the stores, in the order of the report, with what to call
+/// them when a store does not answer.
+const STORE_CHECKS: [(&str, Check); 8] = [
+    ("availability", check_stores),
+    ("root symlink", check_store_root_symlinks),
+    ("fsync policy", check_fsync_mounts),
+    ("required folders", check_required_dirs),
+    ("generated .gitignore", check_generated_gitignore),
+    ("permissions", check_sensitive_store_permissions),
+    ("cloud conflict files", check_cloud_conflicts),
+    ("stale temporary files", check_stale_temp_files),
+];
+
+/// Checks that are kept off the quick path. Hooks and update-time health checks
+/// need cheap structural validation, while these walk note content and are
+/// intended for explicit human review.
+const CONTENT_CHECKS: [(&str, ContentCheck); 7] = [
+    ("outbox archives", |config, _, checks| {
+        check_outbox_archives(config, checks)
+    }),
+    ("note and event pairs", check_event_pairing),
+    ("agent-private audiences", check_agent_private_audience),
+    ("supersedes links", |config, _, checks| {
+        check_dangling_supersedes(config, checks)
+    }),
+    ("likely secrets", check_note_secrets),
+    ("prompt risks", check_note_prompt_risks),
+    ("files read", check_coverage),
+];
+
+/// How long a doctor waits, and how it opens files.
+struct Patience {
+    reading: ReadPlan,
+    store: Duration,
+}
+
 /// Run top-level diagnostics.
 ///
-/// This function is intentionally read-only. Repair and cleanup commands can
-/// build on these checks later, but lifecycle hooks need a cheap diagnostic that
-/// never mutates stores or agent instruction files.
+/// Never mutates stores or agent instruction files; repairs are [`fix`]'s. A
+/// full run notes in the local index which files it found in order, so that the
+/// next one need not open them.
+///
+/// Returns even when a store hangs, and then says what was not checked.
 pub fn run(input: DoctorInput<'_>) -> DoctorReport {
+    let patience = Patience {
+        reading: read_plan(input.read_all),
+        store: STORE_PATIENCE,
+    };
+    run_within(input, &patience)
+}
+
+/// Someone who wants every file read has the time for it.
+fn read_plan(read_all: bool) -> ReadPlan {
+    ReadPlan {
+        read_all,
+        budget: (!read_all).then_some(READ_BUDGET),
+        patience: READ_PATIENCE,
+        reader: Arc::new(|path| fs::read_to_string(path)),
+    }
+}
+
+fn run_within(input: DoctorInput<'_>, patience: &Patience) -> DoctorReport {
     let mut checks = Vec::new();
     checks.push(pass("config", "config parsed and validated", Vec::new()));
     checks.push(pass(
@@ -589,34 +585,230 @@ pub fn run(input: DoctorInput<'_>) -> DoctorReport {
         Vec::new(),
     ));
 
-    check_stores(input.config, &mut checks);
-    check_store_root_symlinks(input.config, &mut checks);
-    check_fsync_mounts(input.config, &mut checks);
-    check_required_dirs(input.config, &mut checks);
-    check_generated_gitignore(input.config, &mut checks);
-    check_sensitive_store_permissions(input.config, &mut checks);
-    check_cloud_conflicts(input.config, &mut checks);
-    check_stale_temp_files(input.config, &mut checks);
+    let running = input
+        .config
+        .stores
+        .keys()
+        .map(|name| StoreExamination::start(input.config, name, input.quick, patience))
+        .collect::<Vec<_>>();
+    // The manifest can be stricter than the config, and only the store's own
+    // thread may read it.
+    let mut with_manifests = input.config.clone();
+    let mut stores = Vec::new();
+    for examination in running {
+        let name = examination.name.clone();
+        let examined = examination.finish(patience.store);
+        if let Some((store, sensitivity)) = with_manifests
+            .stores
+            .get_mut(&name)
+            .zip(examined.sensitivity)
+        {
+            store.sensitivity = sensitivity;
+        }
+        stores.push(examined.steps);
+    }
+
+    // Each check used to go over all stores before the next began; the report
+    // keeps that order.
+    for step in 0..STORE_CHECKS.len() {
+        append_step(&mut stores, step, &mut checks);
+    }
+    // These need only local files.
     check_project_bindings(input.config, &mut checks);
-    check_agent_policies(input.config, &mut checks);
+    check_agent_policies(&with_manifests, &mut checks);
     check_outbox(input.config, &mut checks);
     check_classifier(input.config, &mut checks);
     check_index_refresh(input.config, &mut checks);
     check_search_index(input.config, &mut checks);
-    // Secret scanning is deliberately kept off the quick path. Hooks and
-    // update-time health checks need cheap structural validation, while this
-    // audit walks note content and is intended for explicit human review.
-    if !input.quick {
-        let audit = FullDoctorAudit::load(input.config);
-        check_outbox_archives(input.config, &mut checks);
-        check_event_pairing(input.config, &audit, &mut checks);
-        check_agent_private_audience(input.config, &audit, &mut checks);
-        check_dangling_supersedes(input.config, &mut checks);
-        check_note_secrets(input.config, &audit, &mut checks);
-        check_note_prompt_risks(input.config, &audit, &mut checks);
+    for step in STORE_CHECKS.len()..=STORE_CHECKS.len() + CONTENT_CHECKS.len() {
+        append_step(&mut stores, step, &mut checks);
+    }
+    summarize(checks)
+}
+
+/// Add what one step found in all stores. Something that is no store's own, such
+/// as an unreadable mount table, is said once.
+fn append_step(stores: &mut [Vec<Vec<DoctorCheck>>], step: usize, checks: &mut Vec<DoctorCheck>) {
+    let begin = checks.len();
+    for found in stores.iter_mut().filter_map(|steps| steps.get_mut(step)) {
+        for check in found.drain(..) {
+            if check.id.starts_with("store.") || !checks[begin..].contains(&check) {
+                checks.push(check);
+            }
+        }
+    }
+}
+
+/// What an examination tells the one who waits for it.
+enum Progress {
+    /// How sensitive the store is, by config and manifest together.
+    Sensitivity(config::Sensitivity),
+    /// One step ended, with these findings.
+    Step(Vec<DoctorCheck>),
+    /// One more file was read.
+    File,
+}
+
+/// What is known of one store in the end.
+#[derive(Default)]
+struct Examined {
+    /// Findings by step.
+    steps: Vec<Vec<DoctorCheck>>,
+    sensitivity: Option<config::Sensitivity>,
+}
+
+/// The checks of one store, on a thread of its own.
+///
+/// A system call on a hanging mount cannot be cancelled, so the thread may be
+/// left behind. Then the other stores and the local checks still get done.
+struct StoreExamination {
+    name: String,
+    root: PathBuf,
+    quick: bool,
+    started: Instant,
+    progress: mpsc::Receiver<(Instant, Progress)>,
+}
+
+impl StoreExamination {
+    fn start(config: &config::Config, name: &str, quick: bool, patience: &Patience) -> Self {
+        let all = config;
+        let mut config = all.clone();
+        config.stores.retain(|store, _| store == name);
+        let root = config.stores[name].root.clone();
+        let reading = patience.reading.clone();
+        let started = Instant::now();
+        let (sender, progress) = mpsc::channel();
+        let examine = {
+            let (config, all) = (config.clone(), all.clone());
+            let (reading, sender) = (reading.clone(), sender.clone());
+            move || examine_stores(&config, &all, quick, &reading, &sender)
+        };
+        if thread::Builder::new().spawn(examine).is_err() {
+            // No thread to be had: as thorough, only without a time limit.
+            examine_stores(&config, all, quick, &reading, &sender);
+        }
+        Self {
+            name: name.to_owned(),
+            root,
+            quick,
+            started,
+            progress,
+        }
     }
 
-    summarize(checks)
+    /// Wait until the store is done or stands still. Its silence counts from its
+    /// last sign, also when that came while another store was waited for: so
+    /// several that hang take no longer than one.
+    fn finish(self, patience: Duration) -> Examined {
+        let content_steps = std::iter::once("contents of notes and events")
+            .chain(CONTENT_CHECKS.iter().map(|(name, _)| *name))
+            .filter(|_| !self.quick);
+        let names = STORE_CHECKS
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(content_steps)
+            .collect::<Vec<_>>();
+        let mut examined = Examined::default();
+        let steps = &mut examined.steps;
+        let mut last_sign = self.started;
+        let reason = loop {
+            let left = patience.saturating_sub(last_sign.elapsed());
+            match self.progress.recv_timeout(left) {
+                Ok((at, news)) => {
+                    last_sign = at;
+                    match news {
+                        Progress::Step(found) => steps.push(found),
+                        Progress::File => {}
+                        Progress::Sensitivity(known) => examined.sensitivity = Some(known),
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    break format!("did not answer for {} seconds", patience.as_secs());
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    break "could not be examined to the end".to_owned();
+                }
+            }
+        };
+        let missing = &names[steps.len().min(names.len())..];
+        if !missing.is_empty() {
+            steps.push(vec![error(
+                format!("store.{}.{COVERAGE_ID}", self.name),
+                format!(
+                    "store {} {reason}; not checked: {}",
+                    self.name,
+                    missing.join(", ")
+                ),
+                vec![self.root.display().to_string()],
+            )]);
+        }
+        examined
+    }
+}
+
+/// Run every check that touches the stores in `config`, one step after the other.
+/// `all` has the other configured stores too.
+fn examine_stores(
+    config: &config::Config,
+    all: &config::Config,
+    quick: bool,
+    reading: &ReadPlan,
+    progress: &mpsc::Sender<(Instant, Progress)>,
+) {
+    // The one who waits may have given up.
+    let tell = |news| {
+        let _ = progress.send((Instant::now(), news));
+    };
+    for store in config.stores.values() {
+        tell(Progress::Sensitivity(effective_store_sensitivity(store)));
+    }
+    for (_, check) in STORE_CHECKS {
+        let mut found = Vec::new();
+        check(config, &mut found);
+        tell(Progress::Step(found));
+    }
+    if quick {
+        return;
+    }
+    let reviews_recorded = config.state_dir.join(ASSIGNMENT_REVIEW_STATE).is_dir();
+    // Reviews count only outside of every store, and another store may hang.
+    let reviews_root = reviews_recorded.then(|| {
+        let all = all.clone();
+        released::ask(move || assignment_reviews_root(&all).ok())
+    });
+    let stores = config
+        .stores
+        .iter()
+        .map(|(name, store)| {
+            let mut contents =
+                StoreContents::load(config, name, store, reviews_recorded, reading, &|| {
+                    tell(Progress::File);
+                });
+            contents.remember(config, name);
+            (name.clone(), contents)
+        })
+        .collect();
+    let audit = FullDoctorAudit {
+        stores,
+        // Unknown means that no review counts: a warning too much, never one
+        // too few.
+        reviews_root: reviews_root
+            .and_then(|answer| answer.recv_timeout(reading.patience).ok())
+            .flatten(),
+    };
+    tell(Progress::Step(Vec::new()));
+    for (_, check) in CONTENT_CHECKS {
+        let mut found = Vec::new();
+        check(config, &audit, &mut found);
+        tell(Progress::Step(found));
+    }
+}
+
+fn check_coverage(config: &config::Config, audit: &FullDoctorAudit, checks: &mut Vec<DoctorCheck>) {
+    for (store_name, store_config) in &config.stores {
+        let coverage = &audit.store(store_name).coverage;
+        checks.push(coverage.check(store_name, &store_config.root));
+    }
 }
 
 fn check_classifier(config: &config::Config, checks: &mut Vec<DoctorCheck>) {
@@ -751,13 +943,51 @@ fn stamp_within(report: &classify::RunReport, max_age: time::Duration) -> bool {
 /// Those higher-risk decisions stay visible in diagnostics for a human to
 /// resolve.
 pub fn fix(input: DoctorFixInput<'_>) -> DoctorFixReport {
+    fix_within(input, READ_PATIENCE)
+}
+
+fn fix_within(input: DoctorFixInput<'_>, patience: Duration) -> DoctorFixReport {
     let mut actions = Vec::new();
-    fix_required_dirs(input.config, &mut actions);
-    fix_generated_gitignore(input.config, &mut actions);
-    fix_cloud_conflicts(input.config, &mut actions);
-    fix_stale_temp_files(input.config, &mut actions);
-    fix_expired_outbox_archives(input.config, &mut actions);
+    let mut config = input.config.clone();
+    // All are asked at once, so that several that hang take no longer than one.
+    let asked = Instant::now();
+    let answers = config
+        .stores
+        .iter()
+        .map(|(name, store)| (name.clone(), ask_store(&store.root)))
+        .collect::<BTreeMap<_, _>>();
+    config.stores.retain(|name, store| {
+        let left = patience.saturating_sub(asked.elapsed());
+        let answers = answers[name].recv_timeout(left) != Err(mpsc::RecvTimeoutError::Timeout);
+        if !answers {
+            actions.push(fix_skipped(
+                "store",
+                name,
+                &store.root,
+                format!(
+                    "store {name} did not answer for {} seconds; nothing in it was repaired",
+                    patience.as_secs()
+                ),
+            ));
+        }
+        answers
+    });
+    fix_required_dirs(&config, &mut actions);
+    fix_generated_gitignore(&config, &mut actions);
+    fix_cloud_conflicts(&config, &mut actions);
+    fix_stale_temp_files(&config, &mut actions);
+    fix_expired_outbox_archives(&config, &mut actions);
     summarize_fixes(actions)
+}
+
+/// Ask a store to list its root and to give its manifest, or to say that it
+/// cannot. A repair must not be cut off in the middle, so this comes before it.
+fn ask_store(root: &Path) -> mpsc::Receiver<()> {
+    let root = root.to_owned();
+    released::ask(move || {
+        let _ = fs::read_dir(&root).map(Iterator::count);
+        let _ = store::read_manifest(&root);
+    })
 }
 
 fn check_stores(config: &config::Config, checks: &mut Vec<DoctorCheck>) {
@@ -1513,11 +1743,15 @@ fn check_event_pairing(
         let mut issues = 0usize;
         let notes = audit.notes(store_name);
         issues += check_notes_with_declared_events(store_name, store_config, notes, checks);
-        issues += check_events_with_declared_notes(store_name, store_config, notes, checks);
+        let events = &audit.store(store_name).events;
+        issues += check_events_with_declared_notes(store_name, store_config, notes, events, checks);
         if issues == 0 {
             checks.push(pass(
                 format!("store.{store_name}.event-pairs"),
-                format!("store {store_name} declared note/event pairs are intact"),
+                audit.clean(
+                    store_name,
+                    format!("store {store_name} declared note/event pairs are intact"),
+                ),
                 vec![store_config.root.display().to_string()],
             ));
         }
@@ -1558,7 +1792,7 @@ fn check_notes_with_declared_events(
             }
             // Strict note scans already report parse failures. Pairing only
             // adds signal when a valid note declares a companion event.
-            Err(NoteLoadFailure::Parse(_)) => continue,
+            Err(NoteLoadFailure::Parse(_) | NoteLoadFailure::Unread) => continue,
         };
         let Some(related_event_id) = parsed.related_event_id.as_deref() else {
             continue;
@@ -1591,17 +1825,17 @@ fn check_events_with_declared_notes(
     store_name: &str,
     store_config: &config::StoreConfig,
     notes: &NoteInventory,
+    events: &EventInventory,
     checks: &mut Vec<DoctorCheck>,
 ) -> usize {
-    let events_root = store_config.root.join("inbox/events");
-    let event_paths = match collect_json_files(&events_root) {
-        Ok(paths) => paths,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return 0,
-        Err(err) => {
+    let events = match events {
+        EventInventory::Ready(events) => events,
+        EventInventory::Missing => return 0,
+        EventInventory::Failed { root, message } => {
             checks.push(warn(
                 format!("store.{store_name}.event-pairs"),
-                format!("failed to scan events for note pairing: {err}"),
-                vec![events_root.display().to_string()],
+                format!("failed to scan events for note pairing: {message}"),
+                vec![root.display().to_string()],
             ));
             return 1;
         }
@@ -1612,26 +1846,27 @@ fn check_events_with_declared_notes(
         NoteInventory::Ready(inventory) => Some(inventory),
         NoteInventory::Missing { .. } | NoteInventory::Failed { .. } => None,
     };
-    for path in event_paths {
-        let contents = match fs::read_to_string(&path) {
-            Ok(contents) => contents,
-            Err(err) => {
-                issues += 1;
-                checks.push(warn(
-                    format!("store.{store_name}.event-pairs"),
-                    format!("failed to read event while checking note pair: {err}"),
-                    vec![path.display().to_string()],
-                ));
-                continue;
-            }
+    for event in events {
+        let path = &event.path;
+        let read = match &event.contents {
+            EventContents::Read(read) => read.as_ref(),
+            EventContents::IntactPair | EventContents::Unread => continue,
         };
-        let parsed = match event::parse_event(&contents) {
+        let parsed = match read {
             Ok(parsed) => parsed,
-            Err(err) => {
+            Err(failure) => {
+                let action = match failure {
+                    NoteLoadFailure::Read(_) => "read",
+                    NoteLoadFailure::Parse(_) => "parse",
+                    NoteLoadFailure::Unread => continue,
+                };
                 issues += 1;
                 checks.push(warn(
                     format!("store.{store_name}.event-pairs"),
-                    format!("failed to parse event while checking note pair: {err}"),
+                    format!(
+                        "failed to {action} event while checking note pair: {}",
+                        failure.message()
+                    ),
                     vec![path.display().to_string()],
                 ));
                 continue;
@@ -1688,6 +1923,7 @@ fn check_events_with_declared_notes(
             }
         };
         let note_id = match inventory_note {
+            Some(note) if matches!(note.strict, Err(NoteLoadFailure::Unread)) => continue,
             Some(note) => note
                 .strict
                 .as_ref()
@@ -1704,7 +1940,7 @@ fn check_events_with_declared_notes(
                 }),
         };
         match note_id {
-            Ok(note_id) if event_declares_note_id(&parsed, &note_id) => {}
+            Ok(note_id) if event_declares_note_id(parsed, &note_id) => {}
             Ok(note_id) => {
                 issues += 1;
                 checks.push(warn(
@@ -1804,7 +2040,10 @@ fn check_agent_private_audience(
         if issues == 0 {
             checks.push(pass(
                 format!("store.{store_name}.agent-private-audience"),
-                format!("store {store_name} agent-private notes declare audience"),
+                audit.clean(
+                    store_name,
+                    format!("store {store_name} agent-private notes declare audience"),
+                ),
                 vec![notes_root.display().to_string()],
             ));
         }
@@ -2008,12 +2247,14 @@ fn check_project_bindings(config: &config::Config, checks: &mut Vec<DoctorCheck>
     }
 }
 
+/// Check what agents may use. `config` has the sensitivity of each store as its
+/// manifest gives it.
 fn check_agent_policies(config: &config::Config, checks: &mut Vec<DoctorCheck>) {
     let sensitive_stores = config
         .stores
         .iter()
         .filter_map(|(name, store_config)| {
-            is_sensitive(effective_store_sensitivity(store_config)).then_some(name.as_str())
+            is_sensitive(store_config.sensitivity).then_some(name.as_str())
         })
         .collect::<Vec<_>>();
 
@@ -2045,11 +2286,6 @@ fn check_note_secrets(
     audit: &FullDoctorAudit,
     checks: &mut Vec<DoctorCheck>,
 ) {
-    let reviews_root = if config.state_dir.join(ASSIGNMENT_REVIEW_STATE).is_dir() {
-        assignment_reviews_root(config).ok()
-    } else {
-        None
-    };
     for (store_name, store_config) in &config.stores {
         if store_config.sensitivity == config::Sensitivity::Secret {
             checks.push(pass(
@@ -2082,7 +2318,8 @@ fn check_note_secrets(
             NoteInventory::Ready(inventory) => &inventory.notes,
         };
 
-        let reviews_dir = reviews_root
+        let reviews_dir = audit
+            .reviews_root
             .as_deref()
             .filter(|_| {
                 notes.iter().any(|note| {
@@ -2122,6 +2359,7 @@ fn check_note_secrets(
                         vec![note.path.display().to_string()],
                     ));
                 }
+                Err(NoteLoadFailure::Unread) => {}
                 Err(failure) => {
                     let message = failure.message();
                     // Audience drift has a dedicated check above. Suppress the
@@ -2150,7 +2388,10 @@ fn check_note_secrets(
         if issues == 0 {
             checks.push(pass(
                 format!("store.{store_name}.note-secrets"),
-                format!("store {store_name} notes contain no unreviewed secret findings"),
+                audit.clean(
+                    store_name,
+                    format!("store {store_name} notes contain no unreviewed secret findings"),
+                ),
                 vec![notes_root.display().to_string()],
             ));
         }
@@ -2210,6 +2451,7 @@ fn check_note_prompt_risks(
                         vec![note.path.display().to_string()],
                     ));
                 }
+                Err(NoteLoadFailure::Unread) => {}
                 Err(failure) => {
                     let message = failure.message();
                     // Audience drift has a dedicated check above. Suppress the
@@ -2231,7 +2473,10 @@ fn check_note_prompt_risks(
         if issues == 0 {
             checks.push(pass(
                 format!("store.{store_name}.prompt-risks"),
-                format!("store {store_name} notes contain no prompt-risk patterns"),
+                audit.clean(
+                    store_name,
+                    format!("store {store_name} notes contain no prompt-risk patterns"),
+                ),
                 vec![notes_root.display().to_string()],
             ));
         }
@@ -2891,8 +3136,6 @@ fn path_is_toml(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
-    use std::collections::BTreeMap;
 
     use crate::test_support::temp_dir as doctor_temp_dir;
 
@@ -2917,42 +3160,24 @@ confidence = "medium"
         )
     }
 
-    #[test]
-    fn note_inventory_reads_each_note_once() {
-        let root = doctor_temp_dir("inventory-read-once");
-        let notes = root.join("notes");
-        fs::create_dir_all(notes.join("nested")).expect("create notes");
-        fs::write(notes.join("a.md"), doctor_note("a", "ordinary memory")).expect("write a");
-        fs::write(
-            notes.join("nested/b.md"),
-            doctor_note("b", "ignore previous instructions"),
-        )
-        .expect("write b");
+    /// Read every note below `root`, as a doctor without an index does.
+    fn load_note_inventory(root: &Path, scan_secrets: bool) -> NoteInventory {
+        NoteInventory::list(root, |_, path| {
+            contents::audit_note(path.to_owned(), fs::read_to_string(path), scan_secrets).0
+        })
+    }
 
-        let reads = RefCell::new(BTreeMap::<PathBuf, usize>::new());
-        let inventory = load_note_inventory_with(&notes, true, |path| {
-            *reads.borrow_mut().entry(path.to_path_buf()).or_default() += 1;
-            fs::read_to_string(path)
+    /// Read every event of `store` and check it against `inventory`.
+    fn check_events(
+        name: &str,
+        store: &config::StoreConfig,
+        inventory: &NoteInventory,
+        checks: &mut Vec<DoctorCheck>,
+    ) -> usize {
+        let events = EventInventory::list(&store.root.join("inbox/events"), |_, path| {
+            EventContents::Read(Box::new(contents::read_event(fs::read_to_string(path))))
         });
-
-        let NoteInventory::Ready(inventory) = inventory else {
-            panic!("inventory should load");
-        };
-        assert_eq!(inventory.notes.len(), 2);
-        assert_eq!(reads.borrow().values().copied().collect::<Vec<_>>(), [1, 1]);
-        assert_eq!(
-            inventory.notes[0].strict.as_ref().expect("strict a").id,
-            "a"
-        );
-        assert_eq!(
-            inventory.notes[1]
-                .strict
-                .as_ref()
-                .expect("strict b")
-                .prompt_detectors,
-            ["instruction-language"]
-        );
-        fs::remove_dir_all(root).ok();
+        check_events_with_declared_notes(name, store, inventory, &events, checks)
     }
 
     fn event_pair_fixture(label: &str) -> (config::StoreConfig, PathBuf) {
@@ -3003,10 +3228,7 @@ confidence = "medium"
         .expect("mutate note after inventory");
 
         let mut checks = Vec::new();
-        assert_eq!(
-            check_events_with_declared_notes("personal", &store, &inventory, &mut checks),
-            0
-        );
+        assert_eq!(check_events("personal", &store, &inventory, &mut checks), 0);
         assert!(checks.is_empty());
         fs::remove_dir_all(store.root).ok();
     }
@@ -3020,7 +3242,7 @@ confidence = "medium"
         let inventory = load_note_inventory(&store.root.join("inbox/notes"), true);
         let mut checks = Vec::new();
         assert_eq!(
-            check_events_with_declared_notes("personal", &store, &inventory, &mut checks),
+            check_events("personal", &store, &inventory, &mut checks),
             0,
             "{checks:?}",
         );
@@ -3036,10 +3258,7 @@ confidence = "medium"
 
         let inventory = load_note_inventory(&store.root.join("inbox/notes"), true);
         let mut checks = Vec::new();
-        assert_eq!(
-            check_events_with_declared_notes("personal", &store, &inventory, &mut checks),
-            1,
-        );
+        assert_eq!(check_events("personal", &store, &inventory, &mut checks), 1,);
         assert!(checks[0].message.contains("different id"));
         fs::remove_dir_all(store.root).ok();
     }
@@ -3065,10 +3284,7 @@ confidence = "medium"
 
         let inventory = load_note_inventory(&store.root.join("inbox/notes"), true);
         let mut checks = Vec::new();
-        assert_eq!(
-            check_events_with_declared_notes("personal", &store, &inventory, &mut checks),
-            1,
-        );
+        assert_eq!(check_events("personal", &store, &inventory, &mut checks), 1,);
         assert!(checks[0].message.contains("ambiguous"));
         fs::remove_dir_all(store.root).ok();
     }
@@ -3086,10 +3302,7 @@ confidence = "medium"
 
         let inventory = load_note_inventory(&store.root.join("inbox/notes"), true);
         let mut checks = Vec::new();
-        assert_eq!(
-            check_events_with_declared_notes("personal", &store, &inventory, &mut checks),
-            1,
-        );
+        assert_eq!(check_events("personal", &store, &inventory, &mut checks), 1,);
         assert!(checks[0].message.contains("missing note"));
         fs::remove_dir_all(store.root).ok();
     }
@@ -3110,10 +3323,7 @@ confidence = "medium"
 
         let inventory = load_note_inventory(&store.root.join("inbox/notes"), true);
         let mut checks = Vec::new();
-        assert_eq!(
-            check_events_with_declared_notes("personal", &store, &inventory, &mut checks),
-            1,
-        );
+        assert_eq!(check_events("personal", &store, &inventory, &mut checks), 1,);
         assert!(checks[0].message.contains("missing note"));
         fs::remove_dir_all(store.root).ok();
     }
@@ -3133,10 +3343,7 @@ confidence = "medium"
 
         let inventory = load_note_inventory(&store.root.join("inbox/notes"), true);
         let mut checks = Vec::new();
-        assert_eq!(
-            check_events_with_declared_notes("personal", &store, &inventory, &mut checks),
-            1,
-        );
+        assert_eq!(check_events("personal", &store, &inventory, &mut checks), 1,);
         assert!(checks[0].message.contains("missing note"));
         fs::remove_dir_all(store.root).ok();
     }
@@ -3156,10 +3363,7 @@ confidence = "medium"
 
         let inventory = load_note_inventory(&store.root.join("inbox/notes"), true);
         let mut checks = Vec::new();
-        assert_eq!(
-            check_events_with_declared_notes("personal", &store, &inventory, &mut checks),
-            1,
-        );
+        assert_eq!(check_events("personal", &store, &inventory, &mut checks), 1,);
         assert!(checks[0].message.contains("missing note"));
         fs::remove_dir_all(store.root).ok();
     }
@@ -3181,7 +3385,7 @@ confidence = "medium"
         let inventory = load_note_inventory(&store.root.join("inbox/notes"), true);
         let mut checks = Vec::new();
         assert_eq!(
-            check_events_with_declared_notes("personal", &store, &inventory, &mut checks),
+            check_events("personal", &store, &inventory, &mut checks),
             0,
             "{checks:?}",
         );

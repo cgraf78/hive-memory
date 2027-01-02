@@ -10,7 +10,7 @@ use crate::{event, path as memory_path, write};
 use fs4::{FileExt, TryLockError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::fmt::{self, Display};
 use std::fs::{self, File, OpenOptions};
@@ -18,6 +18,10 @@ use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use time::OffsetDateTime;
+
+mod known;
+
+pub use known::{KnownFiles, KnownNote, ReadPairs, pair_is_intact};
 
 // Bumped to 9 when the freshness fingerprint started folding canonical file
 // count and max file mtime alongside directory mtime, AND the JSONL index began
@@ -324,9 +328,38 @@ struct IndexHeader {
     /// read again. Empty in files of an older `hm`.
     #[serde(default)]
     row_identities: Vec<u64>,
+    /// For each row, in row order, whether its note and event are known to name
+    /// only each other (see [`pair_is_intact`]). Empty in files of an older
+    /// `hm`, which drops it again when it writes the index.
+    ///
+    /// Not in the rows: an older `hm` takes a row with a field that it does not
+    /// know for a damaged one.
+    #[serde(default)]
+    row_pairs_intact: Vec<bool>,
 }
 
-/// Identity of a row whose files have to be read again.
+impl IndexHeader {
+    fn row_files(&self) -> Vec<RowFiles> {
+        let intact = self.row_pairs_intact.iter().copied();
+        self.row_identities
+            .iter()
+            .zip(intact.chain(std::iter::repeat(false)))
+            .map(|(identity, pair_intact)| RowFiles {
+                identity: *identity,
+                pair_intact,
+            })
+            .collect()
+    }
+}
+
+/// What an index says about the files that one of its rows was read from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RowFiles {
+    identity: u64,
+    pair_intact: bool,
+}
+
+/// Identity of a row whose files have to be read again; the default.
 const UNKNOWN_IDENTITY: u64 = 0;
 
 /// Non-fatal index rebuild warning.
@@ -778,9 +811,9 @@ impl PreviousGeneration {
             return self
                 .entries
                 .iter()
-                .zip(&self.header.row_identities)
-                .filter(|(_, identity)| **identity != UNKNOWN_IDENTITY)
-                .map(|(entry, identity)| (entry.note_path.clone(), (*identity, entry.clone())))
+                .zip(self.header.row_files())
+                .filter(|(_, files)| files.identity != UNKNOWN_IDENTITY)
+                .map(|(entry, files)| (entry.note_path.clone(), (files, entry.clone())))
                 .collect();
         }
         if INDEX_ROW_VERSION != UNNAMED_ROW_VERSION
@@ -803,7 +836,11 @@ impl PreviousGeneration {
             unclaimed.remove(&identity_key(&entry.note_path));
             unclaimed.remove(&identity_key(&event_path));
             if identity != UNKNOWN_IDENTITY {
-                rows.insert(entry.note_path.clone(), (identity, entry.clone()));
+                let files = RowFiles {
+                    identity,
+                    pair_intact: false,
+                };
+                rows.insert(entry.note_path.clone(), (files, entry.clone()));
             }
         }
         let new_files = unclaimed
@@ -820,8 +857,8 @@ impl PreviousGeneration {
     }
 }
 
-/// Rows by note path, with the identity of the files they were read from.
-type KnownRows = HashMap<String, (u64, IndexEntry)>;
+/// Rows by note path, with what is known of the files they were read from.
+type KnownRows = HashMap<String, (RowFiles, IndexEntry)>;
 
 fn rebuild_index_with_policy(
     input: RebuildIndexInput<'_>,
@@ -898,8 +935,8 @@ fn rebuild_index_with_policy(
 #[derive(Default)]
 struct RowCandidate {
     entries: Vec<IndexEntry>,
-    /// Identity by note path; a row without one is read again next time.
-    identities: HashMap<String, u64>,
+    /// Files by note path; a row without them is read again next time.
+    files: HashMap<String, RowFiles>,
     /// Notes the deadline left unread.
     unread: usize,
     /// Count and identity sum of the files of those notes, which the published
@@ -942,13 +979,11 @@ fn read_rows(
     for (relative_note_path, note_path) in notes.iter().rev() {
         let ambiguous = times_seen[relative_note_path.as_str()] > 1;
         if !ambiguous
-            && let Some((identity, entry)) = known.get(relative_note_path)
+            && let Some((files, entry)) = known.get(relative_note_path)
             && let Some(event_path) = event_path_of(entry)
-            && *identity == row_identity(&scan.identities, relative_note_path, &event_path)
+            && files.identity == row_identity(&scan.identities, relative_note_path, &event_path)
         {
-            candidate
-                .identities
-                .insert(relative_note_path.clone(), *identity);
+            candidate.files.insert(relative_note_path.clone(), *files);
             candidate.entries.push(entry.clone());
             continue;
         }
@@ -962,7 +997,8 @@ fn read_rows(
             late_reads += 1;
         }
         let warnings_before = warnings.len();
-        let Some(entry) = read_row(input, note_path, relative_note_path, registry, warnings)?
+        let Some((entry, pair_intact)) =
+            read_row(input, note_path, relative_note_path, registry, warnings)?
         else {
             continue;
         };
@@ -983,10 +1019,12 @@ fn read_rows(
         {
             let identity = row_identity(&scan.identities, relative_note_path, &event_path);
             if identity != UNKNOWN_IDENTITY {
-                known.insert(relative_note_path.clone(), (identity, entry.clone()));
-                candidate
-                    .identities
-                    .insert(relative_note_path.clone(), identity);
+                let files = RowFiles {
+                    identity,
+                    pair_intact,
+                };
+                known.insert(relative_note_path.clone(), (files, entry.clone()));
+                candidate.files.insert(relative_note_path.clone(), files);
                 gained += 1;
             }
         }
@@ -1011,15 +1049,15 @@ impl RowCandidate {
     }
 }
 
-/// Read one note and its event from the store. `None` when the note cannot be
-/// used; `warnings` then says why.
+/// Read one note and its event from the store, and say whether they name only
+/// each other. `None` when the note cannot be used; `warnings` then says why.
 fn read_row(
     input: &RebuildIndexInput<'_>,
     note_path: &Path,
     relative_note_path: &str,
     registry: &entity::EntityRegistry,
     warnings: &mut Vec<IndexWarning>,
-) -> Result<Option<IndexEntry>, IndexError> {
+) -> Result<Option<(IndexEntry, bool)>, IndexError> {
     let contents = match fs::read_to_string(note_path) {
         Ok(contents) => contents,
         Err(err) => {
@@ -1049,14 +1087,18 @@ fn read_row(
     let relative_event_path =
         relative_path(input.store_root, &expected_event_path, input.path_case);
     let event = read_paired_event(&expected_event_path, &parsed.front_matter.id, warnings);
-    Ok(Some(entry_from_note(
+    let pair_intact = note_path
+        .strip_prefix(input.store_root)
+        .is_ok_and(|note_path| pair_is_intact(&parsed.front_matter, note_path, event.as_ref()));
+    let entry = entry_from_note(
         &parsed.front_matter,
         &parsed.body,
         relative_note_path,
         event.as_ref().map(|_| relative_event_path.as_str()),
         event.as_ref(),
         registry,
-    )))
+    );
+    Ok(Some((entry, pair_intact)))
 }
 
 /// Publish the rows of one pass. `None` when files changed since `before`, so
@@ -1072,7 +1114,7 @@ fn publish_rows(
 ) -> Result<Option<RebuildIndexReport>, IndexError> {
     let RowCandidate {
         mut entries,
-        mut identities,
+        mut files,
         unread,
         unread_files,
         unread_combined,
@@ -1082,7 +1124,7 @@ fn publish_rows(
         let restored = merge_regressed_snapshot(&previous.entries, &mut entries);
         for note_path in &restored {
             // Its files are missing or hidden right now: look again next time.
-            identities.remove(note_path);
+            files.remove(note_path);
         }
         // With unread notes, a restored row is an old version of one of them.
         if !restored.is_empty() && unread == 0 {
@@ -1138,14 +1180,9 @@ fn publish_rows(
     fingerprint.canonical_files_combined = fingerprint
         .canonical_files_combined
         .wrapping_sub(unread_combined);
-    let row_identities = entries
+    let row_files = entries
         .iter()
-        .map(|entry| {
-            identities
-                .get(&entry.note_path)
-                .copied()
-                .unwrap_or(UNKNOWN_IDENTITY)
-        })
+        .map(|entry| files.get(&entry.note_path).copied().unwrap_or_default())
         .collect::<Vec<_>>();
     let current = projection.complete && snapshot_restored.is_none();
     let shortfall = warnings
@@ -1166,7 +1203,7 @@ fn publish_rows(
     if let Some(previous) = previous
         && previous.header.fingerprint == fingerprint
         && previous.header.row_version == INDEX_ROW_VERSION
-        && previous.header.row_identities == row_identities
+        && previous.header.row_files() == row_files
         && previous.entries == entries
         && previous.projection == projection
     {
@@ -1179,7 +1216,7 @@ fn publish_rows(
         &entries,
         RowOrigin {
             version: INDEX_ROW_VERSION,
-            identities: row_identities,
+            files: row_files,
         },
         &input.options,
     )?;
@@ -1189,7 +1226,7 @@ fn publish_rows(
 /// Where the rows of a generation come from, as its header says it.
 struct RowOrigin {
     version: u32,
-    identities: Vec<u64>,
+    files: Vec<RowFiles>,
 }
 
 fn write_generation(
@@ -1225,6 +1262,22 @@ pub struct AddedNote {
     pub lock: RebuildLock,
 }
 
+/// Take the index lock, waiting a moment for a process that has it.
+fn wait_for_rebuild_lock(
+    cache_dir: &Path,
+    store_name: &str,
+    store_root: &Path,
+) -> Result<Option<RebuildLock>, IndexError> {
+    let started = Instant::now();
+    loop {
+        match try_rebuild_lock(cache_dir, store_name, store_root)? {
+            Some(lock) => return Ok(Some(lock)),
+            None if started.elapsed() >= Duration::from_secs(1) => return Ok(None),
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
 /// Add one note that this process just wrote to the published index.
 ///
 /// Returns `None` when there is no index to add to, another process is writing
@@ -1240,13 +1293,9 @@ pub fn add_written_note(
     note_path: &Path,
     event_path: Option<&Path>,
 ) -> Result<Option<AddedNote>, IndexError> {
-    let started = Instant::now();
-    let lock = loop {
-        match try_rebuild_lock(input.cache_dir, input.store_name, input.store_root)? {
-            Some(lock) => break lock,
-            None if started.elapsed() >= Duration::from_secs(1) => return Ok(None),
-            None => std::thread::sleep(Duration::from_millis(10)),
-        }
+    let Some(lock) = wait_for_rebuild_lock(input.cache_dir, input.store_name, input.store_root)?
+    else {
+        return Ok(None);
     };
     let path = scoped_index_path(input.cache_dir, input.store_name, input.store_root);
     let Some(PreviousGeneration {
@@ -1263,7 +1312,7 @@ pub fn add_written_note(
     let relative_note_path = relative_path(input.store_root, note_path, input.path_case);
     let before = scan_files(input.store_root, note_path, event_path)?;
     let mut warnings = Vec::new();
-    let Some(entry) = read_row(
+    let Some((entry, pair_intact)) = read_row(
         input,
         note_path,
         &relative_note_path,
@@ -1299,15 +1348,19 @@ pub fn add_written_note(
     // one new row says nothing about the others.
     let mut rows = RowOrigin {
         version: header.row_version,
-        identities: Vec::new(),
+        files: Vec::new(),
     };
     if header_rows_identified(&header, &entries) {
-        rows.identities = header.row_identities;
-        rows.identities.insert(
+        rows.files = header.row_files();
+        let identity = event_path_of(&entry).map_or(UNKNOWN_IDENTITY, |event_path| {
+            row_identity(&files.identities, &relative_note_path, &event_path)
+        });
+        rows.files.insert(
             position,
-            event_path_of(&entry).map_or(UNKNOWN_IDENTITY, |event_path| {
-                row_identity(&files.identities, &relative_note_path, &event_path)
-            }),
+            RowFiles {
+                identity,
+                pair_intact,
+            },
         );
     }
     entries.insert(position, entry);
@@ -1969,7 +2022,8 @@ fn render_jsonl(
         projection_sha256: index_projection_sha256(&stored_projection)?,
         projection: Some(stored_projection),
         row_version: rows.version,
-        row_identities: rows.identities,
+        row_identities: rows.files.iter().map(|files| files.identity).collect(),
+        row_pairs_intact: rows.files.iter().map(|files| files.pair_intact).collect(),
     };
     let header_line =
         serde_json::to_string(&header).map_err(|err| IndexError::Json(err.to_string()))?;
@@ -2122,7 +2176,7 @@ fn collect_note_paths(root: &Path, paths: &mut Vec<PathBuf>) -> Result<(), Index
 /// with sub-second mtimes (ext4, APFS, Drive's millisecond metadata) that takes
 /// deliberate mtime restoration; on coarse ones (HFS+, exFAT) a same-size
 /// rewrite within the same second can also slip by. `hm refresh` repairs both.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct CanonicalScan {
     // Byte length of the store root path, so per-file hashing covers only the
     // store-relative suffix of each joined path (the root is fingerprinted
@@ -2141,6 +2195,8 @@ struct CanonicalScan {
     // to know WHICH files changed.
     keep_identities: bool,
     identities: HashMap<String, u64>,
+    // Keys of `identities` that stand for more than one file.
+    shared_keys: HashSet<String>,
     // Taken with the walk, so that two scans show a registry that changed
     // between them.
     entity_registry_modified_nanos: u128,
@@ -2179,11 +2235,13 @@ impl CanonicalScan {
         self.files_combined = self.files_combined.wrapping_add(identity);
         if self.keep_identities {
             let relative = String::from_utf8_lossy(relative_bytes(self.root_len, path));
-            let sum = self
-                .identities
-                .entry(identity_key(relative.trim_start_matches('/')))
-                .or_default();
-            *sum = sum.wrapping_add(identity);
+            let key = identity_key(relative.trim_start_matches('/'));
+            if let Some(sum) = self.identities.get_mut(&key) {
+                *sum = sum.wrapping_add(identity);
+                self.shared_keys.insert(key);
+            } else {
+                self.identities.insert(key, identity);
+            }
         }
         Ok(())
     }
@@ -4033,6 +4091,7 @@ mod tests {
         let fields = header.as_object_mut().expect("header object");
         assert!(fields.remove("row_version").is_some());
         assert!(fields.remove("row_identities").is_some());
+        assert!(fields.remove("row_pairs_intact").is_some());
         fs::write(&path, format!("{header}\n{rows}")).expect("write old index");
     }
 
@@ -4682,7 +4741,7 @@ mod tests {
         )
         .expect("read rows");
         assert_eq!(rows.entries.len(), 1);
-        assert_eq!(rows.identities.len(), 0, "the row is read again next time");
+        assert_eq!(rows.files.len(), 0, "the row is read again next time");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 

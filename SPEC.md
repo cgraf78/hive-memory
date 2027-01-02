@@ -580,7 +580,8 @@ When to write JSON:
 - `hm import`: write JSON to preserve import provenance and dedupe IDs.
 - future `hm compact`: write JSON metadata describing inputs/outputs of compaction.
 - `hm doctor`: may write JSON diagnostic reports only under local state/cache,
-  not the canonical store, unless explicitly asked.
+  not the canonical store, unless explicitly asked. A full run notes in the local
+  index which notes and events it read and found to name only each other.
 
 Benefit: JSON gives agents a durable event stream that is easy to process without
 making Markdown ugly or forcing humans to maintain machine records manually.
@@ -1139,6 +1140,11 @@ Errors/refusals:
 - refusing a broad/sensitive scope mismatch (with a `--force` override when
   config allows it) is DEFERRED; v1 has no `remember --force`.
 - write to outbox when active store is unavailable and offline fallback is enabled.
+  A store that does not answer within 10 seconds, asked before anything is
+  written, is unavailable. The command then ends after its answer, although the
+  store still hangs. When the store's identity is not known either, the command
+  says how to bind the memory. A store that stops only later, in the middle of
+  the write, still holds the command.
 
 ### `hm note`
 
@@ -1954,7 +1960,31 @@ Checks (all surfaces at default verbosity unless noted):
 
 Modes:
 
-- default: read-only diagnostics.
+- default: diagnostics that never change a store. A note and an event whose size
+  and mtime are those the index read them with are judged from the index, without
+  opening them. That holds for a pair known to name only each other; every other
+  file is opened: new, changed, and damaged ones, pairs that name other files, and
+  pairs that no index update or doctor has looked at for that yet. At most
+  8 files of a store are opened at once and none after 30 seconds. What is left
+  unread counts neither as a finding nor as clean. A full run notes in the local
+  index which pairs it found intact, so that the next one goes on from there, and
+  which rows no longer match their files, so that these are opened again each
+  time.
+  The check `store.<name>.coverage` says what the findings rest on, also in the
+  text form: how many files were read and how many were unchanged, or as a
+  warning how many were not checked and why. The other checks of that store then
+  say "in the files that were checked" and keep the status of what they found, so
+  whoever reads the JSON form has to look at this check too. When the index could
+  not be changed, for example during a refresh, the check does not promise that
+  the next run goes on from there, and never after `--read-all`.
+- `--read-all`: open every note and event, without that time limit. Only this
+  notices an edit that kept both size and mtime. Not with `--quick`.
+- diagnostics never wait forever for a store. Files are given up when none
+  arrives for 20 seconds, a store when no check of it ends and no file arrives for
+  60 seconds. The coverage check is then an error that names the checks which were
+  not done. Other stores and the local checks are not affected. `--fix` skips a
+  store that does not give its manifest within 20 seconds; once begun, repairs are
+  not cut off.
 - `--quick`: config/root checks suitable for hooks.
 - `--acknowledge-secret-assignment <note-path> --reviewed-sha256 <sha256>`:
   record a reviewed false positive for a Markdown note under the selected
@@ -2245,7 +2275,9 @@ How v1 hits the budget:
   most 5 seconds in all for a store that does not answer, its curated files
   included. It then searches what is local, warns on stderr that newer records
   can be missing, and starts a detached refresh. Without any local index it
-  fails after the same wait.
+  fails after the same wait. The command ends after its answer, although the
+  store still hangs; the thread that waits for the store, and the process that
+  it belongs to, end when the store answers.
 - prompt BM25 uses the remembered/raw corpus and is unioned with the complete
   deterministic lexical/alias stream, including curated projection entries,
   without reopening canonical files. Candidate generation remains broad across
