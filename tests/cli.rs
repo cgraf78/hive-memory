@@ -1422,6 +1422,100 @@ fn doctor_fix_removes_expired_outbox_archives() {
 }
 
 #[test]
+fn doctor_says_what_it_read() {
+    let dir = temp_dir("doctor-coverage");
+    let config = dir.join("config.toml");
+    let personal = dir.join("personal");
+    write_data_config(&config, &dir.join("data"), &personal);
+    init_store(&personal, "personal");
+    seed_local_projection(&config, "remember this");
+    let doctor = |args: &[&str]| {
+        let mut command = cargo_bin_cmd!("hm");
+        command
+            .args(["--config", config.to_str().expect("utf8 config"), "doctor"])
+            .args(args);
+        command.assert()
+    };
+
+    doctor(&[]).success().stdout(
+        "doctor: ok (errors=0 warnings=0)\n\
+         info: store personal: 0 of 2 notes and events were read, 2 have not changed in size or \
+         time since they were last read; `hm doctor --read-all` reads every file\n",
+    );
+    doctor(&["--read-all"]).success().stdout(
+        "doctor: ok (errors=0 warnings=0)\n\
+         info: store personal: all 2 notes and events were read\n",
+    );
+    doctor(&["--quick"])
+        .success()
+        .stdout("doctor: ok (errors=0 warnings=0)\n");
+    doctor(&["--quick", "--read-all"]).code(2);
+}
+
+/// The examination runs in a child process. Whoever ends the command that they
+/// started must not leave that child behind.
+#[test]
+#[cfg(target_os = "linux")]
+fn doctor_that_is_stopped_leaves_no_process_behind() {
+    let dir = temp_dir("doctor-stopped");
+    let config = dir.join("config.toml");
+    let personal = dir.join("personal");
+    write_data_config(&config, &dir.join("data"), &personal);
+    init_store(&personal, "personal");
+    // Whoever opens a pipe without a writer waits.
+    let manifest = personal.join("manifest.toml");
+    fs::remove_file(&manifest).expect("remove manifest");
+    let made = std::process::Command::new("mkfifo").arg(&manifest).status();
+    assert!(made.expect("run mkfifo").success());
+
+    let mut doctor = common::hermetic_hm_process()
+        .args(["--config", config.to_str().expect("utf8 config"), "doctor"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("start doctor");
+    let id = doctor.id();
+    let child = wait_until("doctor starts a child", || {
+        fs::read_dir("/proc").ok()?.flatten().find_map(|process| {
+            let stat = fs::read_to_string(process.path().join("stat")).ok()?;
+            let (_, rest) = stat.rsplit_once(") ")?;
+            let parent = rest.split(' ').nth(1)?.parse::<u32>().ok()?;
+            let process = process.file_name().to_str()?.parse::<u32>().ok()?;
+            (parent == id).then_some(process)
+        })
+    });
+    // Once it reads the store it has long asked to end with its parent.
+    let threads = format!("/proc/{child}/task");
+    wait_until("the examination begins", || {
+        let threads = fs::read_dir(&threads).ok()?.count();
+        (threads > 1).then_some(())
+    });
+    doctor.kill().expect("stop doctor");
+    doctor.wait().expect("collect doctor");
+    wait_until("the child ends", || {
+        let state = fs::read_to_string(format!("/proc/{child}/stat"));
+        // Nobody may be there to collect it: then it stays as a zombie.
+        state
+            .map_or(true, |state| state.contains(") Z"))
+            .then_some(())
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn wait_until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(found) = ready() {
+            return found;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "waited too long: {what}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn doctor_full_warns_for_note_declaring_missing_event() {
     let dir = temp_dir("doctor-missing-event-pair");
     let config = dir.join("config.toml");
@@ -1718,6 +1812,79 @@ fn doctor_rejects_review_state_inside_the_store_before_creating_it() {
             "review state must be outside configured memory stores",
         ));
     assert!(!nested.exists());
+}
+
+#[test]
+fn doctor_ignores_reviews_that_lie_in_another_store() {
+    let dir = temp_dir("doctor-review-state-in-other-store");
+    let config = dir.join("config.toml");
+    let personal = dir.join("personal");
+    write_data_config(&config, &dir.join("data"), &personal);
+    init_store(&personal, "personal");
+    let (note, _, reviewed) = assignment_review_fixture(&config);
+    let hm = || {
+        let mut command = cargo_bin_cmd!("hm");
+        command.args(["--config", config.to_str().expect("utf8 config"), "doctor"]);
+        command
+    };
+    hm().arg("--acknowledge-secret-assignment")
+        .arg(&note)
+        .arg("--reviewed-sha256")
+        .arg(hive_memory::hash::sha256_hex(reviewed.as_bytes()))
+        .assert()
+        .success();
+    let finding = predicate::str::contains("detectors: secret-assignment");
+    hm().assert().success().stdout(finding.clone().not());
+
+    // Whoever can write to that store could otherwise silence findings here.
+    let work = dir.join("state");
+    init_store(&work, "work");
+    let mut settings = fs::read_to_string(&config).expect("read config");
+    settings += &format!("\n[stores.work]\nroot = \"{}\"\n", work.display());
+    fs::write(&config, settings).expect("write config");
+    hm().assert().success().stdout(finding);
+}
+
+/// A process limit can refuse the child in which these commands work. Root has no
+/// such limit, so there this only shows that they work.
+#[cfg(unix)]
+#[test]
+fn commands_work_where_no_child_process_can_be_had() {
+    let dir = temp_dir("no-child-process");
+    let config = dir.join("config.toml");
+    let personal = dir.join("personal");
+    write_data_config(&config, &dir.join("data"), &personal);
+    init_store(&personal, "personal");
+    let hm = |args: &[&str]| {
+        use std::os::unix::process::CommandExt;
+
+        let mut command = common::hermetic_hm_process();
+        // SAFETY: only an async-signal-safe call between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                let one = libc::rlimit {
+                    rlim_cur: 1,
+                    rlim_max: 1,
+                };
+                match libc::setrlimit(libc::RLIMIT_NPROC, &raw const one) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                }
+            });
+        }
+        let output = command
+            .args(["--config", config.to_str().expect("utf8 config")])
+            .args(args)
+            .output()
+            .expect("run hm");
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).expect("utf8 stdout")
+    };
+    let written = hm(&["remember", "--text", "The quokka is brown."]);
+    assert!(Path::new(&stdout_value(&written, "note:")).is_file());
+    let report: serde_json::Value =
+        serde_json::from_str(&hm(&["doctor", "--json"])).expect("doctor json");
+    assert_eq!(report["ok"], true, "{report}");
 }
 
 #[cfg(unix)]
@@ -12630,6 +12797,70 @@ fn make_hanging_file(path: &Path) {
 
 fn add_hanging_note(root: &Path) {
     make_hanging_file(&root.join("inbox/notes/2000/01/01/hangs.md"));
+}
+
+#[test]
+fn memory_for_a_store_that_hangs_is_queued_once() {
+    let store = IndexedStore::new("write-hangs");
+    store.remember("The copper baseline is the first memory.");
+    let manifest = store.root().join("manifest.toml");
+    let healthy = fs::read(&manifest).expect("read manifest");
+    make_hanging_file(&manifest);
+
+    // Side by side, because each waits for the store.
+    std::thread::scope(|scope| {
+        for kind in ["remember", "note"] {
+            let store = &store;
+            scope.spawn(move || {
+                let output = store
+                    .hm(&[kind, "--text", &format!("The zirconium {kind} is new.")])
+                    .timeout(Duration::from_secs(60))
+                    .output()
+                    .expect("write memory");
+                let text = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success(), "{kind}: {output:?}");
+                assert!(text.contains("\noutbox: "), "{kind}: {text}");
+            });
+        }
+    });
+
+    fs::remove_file(&manifest).expect("remove pipe");
+    fs::write(&manifest, healthy).expect("write manifest");
+    store.hm(&["flush"]).assert().success();
+    let published = files_below(&store.root().join("inbox/notes"));
+    for kind in ["remember", "note"] {
+        let text = format!("The zirconium {kind} is new.");
+        let count = published
+            .iter()
+            .filter(|note| fs::read_to_string(note).expect("read note").contains(&text))
+            .count();
+        assert_eq!(count, 1, "{kind}: {published:?}");
+    }
+}
+
+#[test]
+fn first_memory_for_a_store_that_hangs_says_how_to_bind_it() {
+    let store = IndexedStore::new("first-write-hangs");
+    let manifest = store.root().join("manifest.toml");
+    let healthy = fs::read(&manifest).expect("read manifest");
+    make_hanging_file(&manifest);
+    let output = store
+        .hm(&["remember", "--text", "The zirconium is new."])
+        .timeout(Duration::from_secs(60))
+        .output()
+        .expect("write memory");
+    assert!(output.status.success(), "{output:?}");
+    let said = String::from_utf8_lossy(&output.stderr);
+    let (_, command) = said.split_once("`hm ").expect("a command to run");
+    let (command, _) = command.split_once('`').expect("its end");
+
+    fs::remove_file(&manifest).expect("remove pipe");
+    fs::write(&manifest, healthy).expect("write manifest");
+    let arguments = command.split(' ').collect::<Vec<_>>();
+    let mut bind = cargo_bin_cmd!("hm");
+    bind.arg("--config").arg(store.config()).args(arguments);
+    bind.assert().success();
+    assert_eq!(files_below(&store.root().join("inbox/notes")).len(), 1);
 }
 
 #[test]

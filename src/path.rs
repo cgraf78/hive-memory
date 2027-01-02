@@ -30,9 +30,18 @@ pub enum PathCase {
 /// not fail just because a cloud mount is temporarily missing.
 pub fn resolve_case(mode: &str, root: &Path) -> PathCase {
     match mode {
+        "false" | "true" => configured_case(mode),
+        _ => detect_case(root).unwrap_or_else(platform_default_case),
+    }
+}
+
+/// [`resolve_case`] for a store that cannot be asked now: as it is usual on this
+/// platform, unless the config says otherwise.
+pub fn configured_case(mode: &str) -> PathCase {
+    match mode {
         "false" => PathCase::Insensitive,
         "true" => PathCase::Sensitive,
-        _ => detect_case(root).unwrap_or_else(platform_default_case),
+        _ => platform_default_case(),
     }
 }
 

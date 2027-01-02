@@ -415,6 +415,7 @@ its audience, and cannot change agent-private visibility.
 
 ```sh
 hm doctor             # full diagnostics
+hm doctor --read-all  # open every file, also unchanged ones
 hm doctor --quick     # hook/update-safe subset
 hm doctor --fix       # safe layout repairs only
 hm doctor --json
@@ -434,6 +435,13 @@ review is stored in the host's `state_dir`, outside configured stores. Use
 a trusted, host-local `state_dir`. Edits require a fresh review. Secret
 detection on new writes and the other doctor checks still apply.
 
+`hm doctor` opens only what is new or changed since the local index read it, and
+says how many files that were. An edit that kept a file's size and time is
+noticed only by `hm doctor --read-all`, which can take minutes on a cloud mount.
+Reading stops after 30 seconds; a store that does not answer is given up. Doctor
+then says what it did not check, and the next run goes on from there if there is
+a local index.
+
 `hm sync-status` reports store and index health without mutating
 anything. By default it stays cheap on a cloud mount: it reads the manifest
 and lists only the top level of each canonical tree. `--scan` walks the whole
@@ -448,7 +456,8 @@ Read the `--scan` fields only when `store_scanned` is true.
 ### Offline writes and the outbox
 
 When offline fallback is enabled and a target store is temporarily unavailable,
-writes are queued under `data_dir/outbox` instead of being lost. Agent hooks
+or does not answer within 10 seconds, writes are queued under
+`data_dir/outbox` instead of being lost. Agent hooks
 publish them in the background once the store is reachable again. Without hooks,
 or to see why an item stays queued, run it yourself:
 
@@ -566,14 +575,22 @@ questions:
 
 | Command | Core binary (mean) | Via external `hm` launcher (mean) |
 | --- | --- | --- |
-| `hm search` | ~3ms | ~14ms |
 | `hm context` | ~5ms | ~19ms |
-| `hm remember` | ~4ms | ~14ms |
-| `hm doctor --quick` | ~3ms | ~12ms |
 | `hm sync-status` | ~3ms | ~13ms |
 
-The core binary is single-digit milliseconds per command. The launcher column
-measures an external `hm` wrapper from the author's dotfiles (a thin shell
+`hm search`, `hm remember`, `hm note`, and `hm doctor` work in a child process, so
+that they end even when a store hangs. That costs about a millisecond. Measured
+on a local store of 300 memories, as the median of 150 calls of the core binary,
+both versions built alike:
+
+| Command | Without child process | With child process |
+| --- | --- | --- |
+| `hm search` | 7.0ms | 7.7ms |
+| `hm remember` | 9.3ms | 10.7ms |
+| `hm doctor --quick` | 3.5ms | 4.6ms |
+
+The core binary takes around ten milliseconds or less per command. The launcher
+column measures an external `hm` wrapper from the author's dotfiles (a thin shell
 script that detects the calling agent so writes can record a session receipt);
 this repository does not ship it, and `install.sh` installs the `hm` binary
 and man page without any wrapper. The wrapper adds roughly 10ms of shell
@@ -733,7 +750,7 @@ commands also support `--json`.
 | `hm hook session-start\|prompt-submit\|tool-complete\|stop\|context-reset` | Agent lifecycle hooks |
 | `hm refresh` / `hm flush` / `hm outbox` | Rebuild state; publish queued offline writes |
 | `hm sync-status` | Report store/index health (read-only; `--scan` walks the store) |
-| `hm doctor` | Top-level diagnostics (`--quick`, `--fix`, `--json`) |
+| `hm doctor` | Top-level diagnostics (`--read-all`, `--quick`, `--fix`, `--json`) |
 | `hm eval` | Capture retrieval misses/bad hits as eval fixtures |
 
 Run `hm <command> --help` for the full flag set.

@@ -123,11 +123,16 @@ struct DoctorArgs {
     /// Run the hook/update-safe subset.
     #[arg(long)]
     quick: bool,
+    /// Open every note and event, also those that have not changed since they
+    /// were last read. On a cloud mount this can take minutes. Gives up when
+    /// no file arrives for 20 seconds, and says so.
+    #[arg(long, conflicts_with = "quick")]
+    read_all: bool,
     /// Perform safe layout repairs before reporting diagnostics.
     #[arg(long)]
     fix: bool,
     /// Acknowledge a reviewed false positive for this exact note on this host.
-    #[arg(long, value_name = "NOTE_PATH", requires = "reviewed_sha256", conflicts_with_all = ["quick", "fix", "json"])]
+    #[arg(long, value_name = "NOTE_PATH", requires = "reviewed_sha256", conflicts_with_all = ["quick", "read_all", "fix", "json"])]
     acknowledge_secret_assignment: Option<PathBuf>,
     /// SHA-256 of the exact saved note that was reviewed.
     #[arg(long, requires = "acknowledge_secret_assignment")]
@@ -304,10 +309,30 @@ struct ReconcileArgs {
 
 fn main() {
     let cli = Cli::parse();
+    // These give up on a store that hangs, and leave a thread waiting for it.
+    let may_leave_thread = matches!(
+        cli.command,
+        Some(Command::Doctor(_) | Command::Search(_) | Command::Remember(_) | Command::Note(_))
+    );
+    let status = if may_leave_thread {
+        hive_memory::released::run(|| report(cli))
+    } else {
+        report(cli)
+    };
+    if status != 0 {
+        std::process::exit(status.into());
+    }
+}
+
+/// Run the command, print its error if it has one, and return the exit status.
+fn report(cli: Cli) -> u8 {
     let json = cli.wants_json();
-    if let Err(err) = run(cli) {
-        emit_cli_error(&err, json);
-        std::process::exit(exit_code(&err));
+    match run(cli) {
+        Ok(()) => 0,
+        Err(err) => {
+            emit_cli_error(&err, json);
+            exit_code(&err)
+        }
     }
 }
 
@@ -461,7 +486,7 @@ fn error_code(err: &anyhow::Error) -> &'static str {
 }
 
 /// Return the process status for an operational CLI error.
-fn exit_code(err: &anyhow::Error) -> i32 {
+fn exit_code(err: &anyhow::Error) -> u8 {
     if err.downcast_ref::<BackendUnavailable>().is_some() {
         5
     } else if err.downcast_ref::<PrivacyRefusal>().is_some() {
@@ -523,6 +548,7 @@ fn run_doctor(args: DoctorArgs, context: CliContext) -> Result<()> {
     let report = doctor::run(doctor::DoctorInput {
         config: &config,
         quick: args.quick,
+        read_all: args.read_all,
     });
 
     if args.json {
@@ -558,10 +584,14 @@ fn run_doctor(args: DoctorArgs, context: CliContext) -> Result<()> {
             report.summary.warnings
         );
         for check in &report.checks {
-            if check.severity == doctor::DoctorSeverity::Info {
+            let info = check.severity == doctor::DoctorSeverity::Info;
+            if info && !check.is_coverage() {
                 continue;
             }
             println!("{}: {}", check.severity, check.message);
+            if info {
+                continue;
+            }
             for path in &check.paths {
                 println!("  path: {path}");
             }
@@ -786,6 +816,17 @@ fn read_store_manifest(
     Ok(manifest)
 }
 
+/// How long a write waits for its store to answer before it is queued.
+const WRITE_STORE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether the store says anything about its manifest within `wait`, be it that
+/// there is none.
+fn store_answers(root: &std::path::Path, wait: std::time::Duration) -> bool {
+    let root = root.to_owned();
+    let answer = hive_memory::released::ask(move || store::read_manifest(&root).is_ok());
+    answer.recv_timeout(wait) != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+}
+
 fn known_store_identity(
     config: &Config,
     store_name: &str,
@@ -962,16 +1003,45 @@ fn run_write_memory(
     // selected store is temporarily unreachable and policy explicitly permits a
     // local durable fallback; policy or manifest errors must not be hidden as
     // offline work.
-    let outcome = match read_store_manifest(&config, &resolved_store.name, store_config) {
+    // A store that hangs counts as one that is not there. Nothing has been written
+    // yet then, so the memory can be queued without arriving twice.
+    let answers = store_answers(&store_config.root, WRITE_STORE_WAIT);
+    let manifest = if answers {
+        read_store_manifest(&config, &resolved_store.name, store_config)
+    } else {
+        Err(store::StoreError::Io {
+            action: "read manifest",
+            path: store_config.root.clone(),
+            message: format!("no answer within {} seconds", WRITE_STORE_WAIT.as_secs()),
+        })
+    };
+    let outcome = match manifest {
         Ok(manifest) => write_canonical_memory(&store_config.root, &manifest, write_input)?,
         Err(store::StoreError::Io { .. }) if config.offline.write_fallback_enabled() => {
-            enqueue_outbox_memory(
+            let name = &resolved_store.name;
+            let identity = known_store_identity(&config, name, store_config)?;
+            let unbound = identity.is_none();
+            let queued = enqueue_outbox_memory(
                 &config,
                 store_config,
-                &resolved_store.name,
-                known_store_identity(&config, &resolved_store.name, store_config)?,
+                name,
+                identity,
+                if answers {
+                    memory_path::resolve_case(&config.storage.case_sensitive, &store_config.root)
+                } else {
+                    memory_path::configured_case(&config.storage.case_sensitive)
+                },
                 write_input,
-            )?
+            )?;
+            if unbound && !answers {
+                // It can be there again in a moment, but no flush would publish
+                // this memory by itself.
+                eprintln!(
+                    "warning: store {name} did not answer, and this machine has not read it before; when it answers, publish the memory with `hm flush --bind {} --store {name}`",
+                    queued.id
+                );
+            }
+            queued
         }
         Err(store::StoreError::Io { .. }) => {
             return Err(BackendUnavailable {
@@ -1144,6 +1214,7 @@ fn enqueue_outbox_memory(
     store_config: &StoreConfig,
     store_name: &str,
     expected_store_id: Option<String>,
+    path_case: memory_path::PathCase,
     input: MemoryWriteFields,
 ) -> Result<MemoryWriteOutcome> {
     let id = id::new_write_id(&id::WriteIdContext {
@@ -1166,7 +1237,6 @@ fn enqueue_outbox_memory(
     // Outbox metadata is read before payloads are committed to the store, so it
     // must use the same store-relative path contract as canonical events and
     // indexes instead of relying on later filesystem discovery to normalize it.
-    let path_case = memory_path::resolve_case(&config.storage.case_sensitive, &store_config.root);
     let note_relative_path = note::note_relative_path(&id, input.created_at);
     let event_relative_path = event::event_relative_path(&id, input.created_at);
     let note_input = note::NoteWriteInput {

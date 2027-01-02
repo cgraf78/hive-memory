@@ -38,8 +38,13 @@ This directory owns the `hm` CLI and library implementation.
 - `hook.rs` owns agent lifecycle hook session state and the prompt heuristic.
 - `recall_cutoff.rs` owns the trial of a relevance cutoff for prompt deliveries:
   its score and its private log. It never changes a delivery.
+- `index/known.rs` answers from the index which notes and events are unchanged,
+  and notes which pairs need not be opened again.
 - `refresh_state.rs` notes index refreshes that did not finish, for `hm doctor`.
 - `outbox.rs` owns the durable local offline outbox and `hm flush`.
+- `doctor/contents.rs` decides which files a full doctor opens, and opens them.
+- `released.rs` lets a command return while one of its threads is stuck in a
+  dead mount.
 - `doctor.rs` and `secret.rs` own operational diagnostics/repairs and write-path
   secret detection.
 - `eval.rs` owns retrieval eval corpus and fixture helpers; `version.rs`

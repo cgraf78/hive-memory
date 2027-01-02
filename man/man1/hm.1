@@ -101,6 +101,11 @@ topic; an explicit subject replaces it and context reset clears it.
 Run top-level diagnostics. Use
 .B --quick
 for hook-friendly checks.
+Notes and events that have not changed in size or time since they were last read
+are judged from the local index; use
+.B --read-all
+to open every file, which can take minutes on a cloud mount.
+It gives up when no file arrives for 20 seconds, and says so.
 After reviewing a false positive, use
 .BI "--acknowledge-secret-assignment " note-path
 with
