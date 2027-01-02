@@ -1452,12 +1452,25 @@ fn doctor_says_what_it_read() {
     doctor(&["--quick", "--read-all"]).code(2);
 }
 
-/// The examination runs in a child process. Whoever ends the command that they
-/// started must not leave that child behind.
+/// These commands work in a child process, because a thread that a dead mount
+/// holds would keep the command itself from ending. Whoever ends the command
+/// that they started must not leave that child behind.
 #[test]
 #[cfg(target_os = "linux")]
-fn doctor_that_is_stopped_leaves_no_process_behind() {
-    let dir = temp_dir("doctor-stopped");
+fn commands_work_in_a_child_that_ends_with_them() {
+    for arguments in [
+        &["doctor"][..],
+        &["search", "zirconium"],
+        &["remember", "--text", "The zirconium is new."],
+        &["note", "--text", "The zirconium is new."],
+    ] {
+        stop_while_the_store_hangs(arguments);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn stop_while_the_store_hangs(arguments: &[&str]) {
+    let dir = temp_dir("stopped-command");
     let config = dir.join("config.toml");
     let personal = dir.join("personal");
     write_data_config(&config, &dir.join("data"), &personal);
@@ -1468,29 +1481,33 @@ fn doctor_that_is_stopped_leaves_no_process_behind() {
     let made = std::process::Command::new("mkfifo").arg(&manifest).status();
     assert!(made.expect("run mkfifo").success());
 
-    let mut doctor = common::hermetic_hm_process()
-        .args(["--config", config.to_str().expect("utf8 config"), "doctor"])
+    let mut command = common::hermetic_hm_process()
+        .args(["--config", config.to_str().expect("utf8 config")])
+        .args(arguments)
         .stdout(std::process::Stdio::null())
         .spawn()
-        .expect("start doctor");
-    let id = doctor.id();
-    let child = wait_until("doctor starts a child", || {
+        .expect("start the command");
+    let id = command.id();
+    // Other programs that it starts have another command line.
+    let line = |process: u32| fs::read(format!("/proc/{process}/cmdline")).ok();
+    let started = format!("{arguments:?} starts a child");
+    let child = wait_until(&started, || {
         fs::read_dir("/proc").ok()?.flatten().find_map(|process| {
             let stat = fs::read_to_string(process.path().join("stat")).ok()?;
             let (_, rest) = stat.rsplit_once(") ")?;
             let parent = rest.split(' ').nth(1)?.parse::<u32>().ok()?;
             let process = process.file_name().to_str()?.parse::<u32>().ok()?;
-            (parent == id).then_some(process)
+            (parent == id && line(process) == line(id)).then_some(process)
         })
     });
     // Once it reads the store it has long asked to end with its parent.
     let threads = format!("/proc/{child}/task");
-    wait_until("the examination begins", || {
+    wait_until("the child begins", || {
         let threads = fs::read_dir(&threads).ok()?.count();
         (threads > 1).then_some(())
     });
-    doctor.kill().expect("stop doctor");
-    doctor.wait().expect("collect doctor");
+    command.kill().expect("stop the command");
+    command.wait().expect("collect the command");
     wait_until("the child ends", || {
         let state = fs::read_to_string(format!("/proc/{child}/stat"));
         // Nobody may be there to collect it: then it stays as a zombie.

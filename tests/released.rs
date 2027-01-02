@@ -26,6 +26,38 @@ fn the_end_of_the_child_is_the_end_of_the_command() {
     assert_eq!(killed, 128 + 9);
 }
 
+/// A thread that a dead mount holds keeps the child, and with it the child's end
+/// of the pipe. Here a process of its own holds that end.
+#[test]
+fn a_child_that_cannot_end_holds_nobody_up() {
+    use std::io::{self, Read};
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    let _alone = CHILDREN.lock();
+    let (mut until, test) = io::pipe().expect("pipe");
+    let started = Instant::now();
+    let status = hive_memory::released::run(move || {
+        // SAFETY: the new process only closes, reads, and ends.
+        unsafe {
+            if libc::fork() == 0 {
+                libc::close(test.as_raw_fd());
+                // Ends with the test, and in any case after a minute.
+                libc::alarm(60);
+                let _ = until.read(&mut [0]);
+                libc::_exit(0);
+            }
+        }
+        3
+    });
+    let taken = started.elapsed();
+    assert_eq!(status, 3);
+    assert!(taken < Duration::from_secs(20), "{taken:?}");
+    // Nobody waited for the child, and the other tests here count children.
+    // SAFETY: no pointers.
+    while unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) } > 0 {}
+}
+
 #[test]
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn a_command_collects_the_child_that_it_worked_in() {

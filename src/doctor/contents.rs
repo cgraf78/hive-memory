@@ -102,6 +102,22 @@ enum ReadStop {
     Failure,
 }
 
+impl ReadStop {
+    fn reason(self) -> String {
+        match self {
+            Self::Budget(budget) => {
+                let seconds = budget.as_secs();
+                format!("reading them takes longer than {seconds} seconds")
+            }
+            Self::Silence(patience) => {
+                let seconds = patience.as_secs();
+                format!("the store did not answer for {seconds} seconds")
+            }
+            Self::Failure => "reading them failed unexpectedly".to_owned(),
+        }
+    }
+}
+
 impl Coverage {
     /// A line about what is in order, limited to what was looked at.
     pub fn clean(&self, message: String) -> String {
@@ -117,20 +133,31 @@ impl Coverage {
         let id = format!("store.{store_name}.{COVERAGE_ID}");
         let paths = vec![root.display().to_string()];
         let files = self.unchanged + self.read + self.unread;
+        let unchecked = self.stopped.filter(|_| self.unread > 0).map(|stopped| {
+            format!(
+                "{} of {files} notes and events were not checked, because {}",
+                self.unread,
+                stopped.reason()
+            )
+        });
+        // Another problem must not hide that files were left out.
+        let also = unchecked
+            .as_ref()
+            .map_or_else(String::new, |unchecked| format!("; {unchecked}"));
         if self.unlisted {
             let message = format!(
-                "store {store_name}: a folder of notes or events could not be listed; {} files of the others were read",
+                "store {store_name}: a folder of notes or events could not be listed; {} files of the others were read{also}",
                 self.read
             );
             return warn(id, message, paths);
         }
         if self.forgets {
             let message = format!(
-                "store {store_name}: files differ from the index although size and time are the same, and the index could not be changed; only `hm doctor --read-all` finds again what is wrong with them"
+                "store {store_name}: files differ from the index although size and time are the same, and the index could not be changed; only `hm doctor --read-all` finds again what is wrong with them{also}"
             );
             return warn(id, message, paths);
         }
-        let Some(stopped) = self.stopped.filter(|_| self.unread > 0) else {
+        let Some(unchecked) = unchecked else {
             let message = match self.unchanged {
                 0 => format!("store {store_name}: all {files} notes and events were read"),
                 unchanged => format!(
@@ -140,21 +167,6 @@ impl Coverage {
             };
             return pass(id, message, paths);
         };
-        let reason = match stopped {
-            ReadStop::Budget(budget) => {
-                format!(
-                    "reading them takes longer than {} seconds",
-                    budget.as_secs()
-                )
-            }
-            ReadStop::Silence(patience) => {
-                format!(
-                    "the store did not answer for {} seconds",
-                    patience.as_secs()
-                )
-            }
-            ReadStop::Failure => "reading them failed unexpectedly".to_owned(),
-        };
         let next = if self.goes_on {
             "the next `hm doctor` goes on from here, and "
         } else {
@@ -163,8 +175,7 @@ impl Coverage {
         warn(
             id,
             format!(
-                "store {store_name}: {} of {files} notes and events were not checked, because {reason}; {next}`hm doctor --read-all` reads every file",
-                self.unread
+                "store {store_name}: {unchecked}; {next}`hm doctor --read-all` reads every file"
             ),
             paths,
         )
@@ -201,8 +212,9 @@ enum Found {
 }
 
 /// Order in which files are opened: what the index does not know in its present
-/// state comes first, because findings are most likely there. Then newest
-/// first, each note with its event.
+/// state comes first, because findings are most likely there, and so does a note
+/// whose known finding only needs its review. Then newest first, each note with
+/// its event.
 type Rank = (bool, Reverse<OsString>);
 
 impl StoreContents {
@@ -238,7 +250,8 @@ impl StoreContents {
                 position,
                 scan_secrets,
             };
-            jobs.push(job(row.is_some(), path, part));
+            let settled = row.is_some_and(|row| !row.pair_intact);
+            jobs.push(job(settled, path, part));
             AuditedNote::unread(path)
         });
         let events_root = store.root.join("inbox/events");
@@ -803,6 +816,17 @@ mod tests {
             let mut header: serde_json::Value = serde_json::from_str(header).expect("header");
             let fields = header.as_object_mut().expect("object");
             assert!(fields.remove("row_pairs_intact").is_some());
+            fs::write(self.index_path(), format!("{header}\n{rows}")).expect("write index");
+        }
+
+        /// As `forget_pairs`, for all but the pair of `note`.
+        fn forget_other_pairs(&self, note: &Path) {
+            let contents = fs::read_to_string(self.index_path()).expect("read index");
+            let (header, rows) = contents.split_once('\n').expect("header line");
+            let mut header: serde_json::Value = serde_json::from_str(header).expect("header");
+            let name = note.file_name().and_then(|name| name.to_str());
+            let kept = |row: &str| row.contains(name.expect("name"));
+            header["row_pairs_intact"] = rows.lines().map(kept).collect();
             fs::write(self.index_path(), format!("{header}\n{rows}")).expect("write index");
         }
 
@@ -1419,6 +1443,66 @@ mod tests {
     }
 
     #[test]
+    fn another_problem_does_not_hide_that_files_were_not_checked() {
+        let case = Case::new("doctor-unlisted-and-slow");
+        for number in 0..10 {
+            case.write(number, "An ordinary memory.");
+        }
+        let events = case.root().join("inbox/events");
+        fs::remove_dir_all(&events).expect("remove events");
+        fs::write(&events, "no folder").expect("write file");
+        let pause = Duration::from_millis(600);
+        let mut slow = case.plan(move |path| {
+            thread::sleep(pause);
+            fs::read_to_string(path)
+        });
+        slow.reading.budget = Some(pause / 2);
+        let report = case.run(&slow);
+        let line = coverage(&report);
+        assert_eq!(line.status, DoctorStatus::Warn);
+        for part in [
+            "could not be listed",
+            "2 of 10 notes and events were not checked",
+        ] {
+            assert!(line.message.contains(part), "{line:?}");
+        }
+        let untraceable = Coverage {
+            unread: 1,
+            stopped: Some(ReadStop::Silence(Duration::from_secs(20))),
+            forgets: true,
+            ..Coverage::default()
+        };
+        let message = untraceable.check("personal", case.root()).message;
+        for part in [
+            "only `hm doctor --read-all` finds again",
+            "1 of 1 notes and events were not checked, because the store did not answer",
+        ] {
+            assert!(message.contains(part), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_known_finding_is_looked_up_before_the_time_is_over() {
+        let case = Case::new("doctor-finding-first");
+        let secret = case.write(0, "Set SERVICE_AUTH_TOKEN=1 for the local login.");
+        for number in 1..20 {
+            case.write(number, "An ordinary memory.");
+        }
+        case.refresh();
+        case.forget_other_pairs(&secret.note);
+        fs::create_dir_all(
+            case.config
+                .state_dir
+                .join(super::super::ASSIGNMENT_REVIEW_STATE),
+        )
+        .expect("create folder of reviews");
+        let report = case.doctor();
+        assert_eq!(warnings(&report).len(), 1, "{report:?}");
+        let opened = case.opened.lock().expect("list").clone();
+        assert!(opened[..READERS].contains(&secret.note), "{opened:?}");
+    }
+
+    #[test]
     fn an_event_that_gives_another_day_than_its_folder_is_not_mistaken_for_another() {
         let case = Case::new("doctor-other-day");
         let pair = case.write(1, "An ordinary memory.");
@@ -1517,8 +1601,10 @@ mod tests {
     fn several_stores_that_hang_take_no_longer_than_one() {
         let names = ["first", "second", "third", "fourth"];
         let case = Case::with_stores("doctor-hanging-stores", &names);
+        let mut manifests = BTreeMap::new();
         for name in names {
             let manifest = case.config.stores[name].root.join("manifest.toml");
+            manifests.insert(name, fs::read(&manifest).expect("read manifest"));
             fs::remove_file(&manifest).expect("remove manifest");
             let made = std::process::Command::new("mkfifo").arg(&manifest).status();
             assert!(made.expect("run mkfifo").success());
@@ -1539,6 +1625,22 @@ mod tests {
         let report = case.run(&patience);
         assert_eq!(report.summary.errors, names.len(), "{report:?}");
         let examined = started.elapsed() - asked;
+        assert!(examined < wait * 2, "{examined:?}");
+
+        // Each gives signs of life first, while another one is waited for.
+        for name in names {
+            let root = &case.config.stores[name].root;
+            fs::remove_file(root.join("manifest.toml")).expect("remove pipe");
+            fs::write(root.join("manifest.toml"), &manifests[name]).expect("write manifest");
+            let later = root.join("generated/.gitignore");
+            fs::remove_file(&later).expect("remove file");
+            let made = std::process::Command::new("mkfifo").arg(&later).status();
+            assert!(made.expect("run mkfifo").success());
+        }
+        let started = std::time::Instant::now();
+        let report = case.run(&patience);
+        assert_eq!(report.summary.errors, names.len(), "{report:?}");
+        let examined = started.elapsed();
         assert!(examined < wait * 2, "{examined:?}");
     }
 

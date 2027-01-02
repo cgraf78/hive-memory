@@ -1965,10 +1965,11 @@ Modes:
   opening them. That holds for a pair known to name only each other; every other
   file is opened: new, changed, and damaged ones, pairs that name other files, and
   pairs that no index update or doctor has looked at for that yet. At most
-  8 files are opened at once and none after 30 seconds. What is left unread
-  counts neither as a finding nor as clean. A full run notes in the local index
-  which pairs it found intact, so that the next one goes on from there, and which
-  rows no longer match their files, so that these are opened again each time.
+  8 files of a store are opened at once and none after 30 seconds. What is left
+  unread counts neither as a finding nor as clean. A full run notes in the local
+  index which pairs it found intact, so that the next one goes on from there, and
+  which rows no longer match their files, so that these are opened again each
+  time.
   The check `store.<name>.coverage` says what the findings rest on, also in the
   text form: how many files were read and how many were unchanged, or as a
   warning how many were not checked and why. The other checks of that store then
