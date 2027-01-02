@@ -87,6 +87,9 @@ pub(super) struct Coverage {
     stopped: Option<ReadStop>,
     /// The next run need not read again what this one has read.
     goes_on: bool,
+    /// Every file was to be opened. The next run does not go on with that: it
+    /// trusts the index again, also about the files left out now.
+    read_all: bool,
     /// Findings of `--read-all` that the next run without it does not see.
     forgets: bool,
     /// A folder could not be listed, so that nobody knows how many files it has.
@@ -232,7 +235,10 @@ impl StoreContents {
         let trusted = known.as_ref().filter(|_| !plan.read_all);
         let scan_secrets = store.sensitivity != config::Sensitivity::Secret;
         let mut jobs: Vec<(Rank, Job)> = Vec::new();
-        let mut coverage = Coverage::default();
+        let mut coverage = Coverage {
+            read_all: plan.read_all,
+            ..Coverage::default()
+        };
 
         let notes_root = store.root.join("inbox/notes");
         let mut notes = NoteInventory::list(&notes_root, |position, path| {
@@ -323,7 +329,8 @@ impl StoreContents {
             let noted = known
                 .record(&self.pairs, &config.cache_dir, store_name, &options)
                 .unwrap_or(false);
-            self.coverage.goes_on = noted && !self.pairs.intact.is_empty();
+            self.coverage.goes_on =
+                noted && !self.coverage.read_all && !self.pairs.intact.is_empty();
             // Others are opened each time anyway.
             let trusted = |note: &PathBuf| known.note(note).is_some_and(|row| row.pair_intact);
             self.coverage.forgets = !noted && self.pairs.outdated.iter().any(trusted);
@@ -1275,11 +1282,19 @@ mod tests {
                 .message
                 .ends_with("in the files that were checked")
         );
+        assert!(line.message.contains("goes on from here"), "{line:?}");
         assert_eq!(coverage(&case.run(&slow)).status, DoctorStatus::Warn);
         let last = case.run(&slow);
         assert_eq!(coverage(&last).status, DoctorStatus::Pass);
         assert_eq!(warnings(&last).len(), 10);
         assert_eq!(findings(&last), findings(&case.thorough()));
+
+        // The next run would trust the index about the files left out here.
+        slow.reading.read_all = true;
+        let cut = case.run(&slow);
+        let line = coverage(&cut);
+        assert!(line.message.contains("12 of 20"), "{line:?}");
+        assert!(!line.message.contains("goes on from here"), "{line:?}");
     }
 
     fn hold_index_lock(case: &Case) -> index::RebuildLock {

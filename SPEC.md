@@ -1976,7 +1976,7 @@ Modes:
   say "in the files that were checked" and keep the status of what they found, so
   whoever reads the JSON form has to look at this check too. When the index could
   not be changed, for example during a refresh, the check does not promise that
-  the next run goes on from there.
+  the next run goes on from there, and never after `--read-all`.
 - `--read-all`: open every note and event, without that time limit. Only this
   notices an edit that kept both size and mtime. Not with `--quick`.
 - diagnostics never wait forever for a store. Files are given up when none
